@@ -128,7 +128,7 @@ class ResendWalletTransactionsTest(BitcoinTestFramework):
             node.getmempoolentry(child_txid)
 
     def test_received_rebroadcast(self):
-        self.log.info("Test rebroadcast of transactions received by others")
+        self.log.info("Test that transactions received from others are not rebroadcast")
         self.nodes[1].createwallet("otherrecv")
         wallet = self.nodes[1].get_wallet_rpc("otherrecv")
 
@@ -157,11 +157,17 @@ class ResendWalletTransactionsTest(BitcoinTestFramework):
         self.log.info("Connect p2p who hasn't seen the tx")
         peer = node1.add_p2p_connection(P2PTxInvStore())
 
-        self.log.info("Check that rebroadcast happens after 36 hours")
-        with node1.assert_debug_log(['resubmit 1 unconfirmed transactions']):
+        self.log.info("Check that no rebroadcast happens after 36 hours")
+        with node1.assert_debug_log(expected_msgs=[], unexpected_msgs=['resubmit']):
             node1.bumpmocktime(RESEND_TIMER_LIMIT)
             node1.mockscheduler(60)
-            peer.wait_for_broadcast([recv_wtxid])
+            # MaybeResendWalletTxs runs on the scheduler thread, wait for it
+            node1.syncwithvalidationinterfacequeue()
+        assert int(recv_wtxid, 16) not in peer.get_invs()
+
+        self.log.info("Check that the tx is not loaded into the mempool on startup")
+        self.restart_node(1, extra_args=["-persistmempool=0", f"-mocktime={node1.mocktime}"])
+        assert_raises_rpc_error(-5, "Transaction not in mempool", node1.getmempoolentry, recv_txid)
 
     def test_resubmit_on_load(self):
         self.log.info("Test loading a wallet only resubmits to the mempool and does not broadcast")
