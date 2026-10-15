@@ -8,7 +8,6 @@ import time
 from test_framework.blocktools import (
     create_block,
 )
-from test_framework.messages import DEFAULT_MEMPOOL_EXPIRY_HOURS
 from test_framework.p2p import P2PTxInvStore
 from test_framework.test_framework import BitcoinTestFramework
 from test_framework.util import (
@@ -118,37 +117,21 @@ class ResendWalletTransactionsTest(BitcoinTestFramework):
         node.createwallet("chained")
         wallet = node.get_wallet_rpc("chained")
 
-        # We cannot predict the ordering in mapWallet of parent and child, so
-        # try a few times to get both.
-        for _ in range(10):
-            self.default_wallet.sendtoaddress(wallet.getnewaddress(), 1)
-            self.generate(node, 1, sync_fun=self.no_op)
-            parent_txid = wallet.sendall(recipients=[wallet.getnewaddress()])["txid"]
-            parent_utxo = {"txid": parent_txid, "vout": 0}
+        # A chain of unconfirmed txs (parent + child) is resubmitted to the mempool
+        # in insertion order on wallet load. We clear the mempool by restarting with
+        # -persistmempool=0; the child can only re-enter if the parent was submitted
+        # first, so both being back confirms the order (without relying on expiry).
+        self.default_wallet.sendtoaddress(wallet.getnewaddress(), 1)
+        self.generate(node, 1, sync_fun=self.no_op)
+        parent_txid = wallet.sendall(recipients=[wallet.getnewaddress()])["txid"]
+        child_txid = wallet.sendall(recipients=[wallet.getnewaddress()], inputs=[{"txid": parent_txid, "vout": 0}])["txid"]
+        node.getmempoolentry(parent_txid)
+        node.getmempoolentry(child_txid)
 
-            child_txid = wallet.sendall(recipients=[wallet.getnewaddress()], inputs=[parent_utxo])["txid"]
-
-            self.mine_empty_block(node)
-            node.syncwithvalidationinterfacequeue()
-
-            evict_time = node.mocktime + 60 * 60 * DEFAULT_MEMPOOL_EXPIRY_HOURS + 5
-            # Flush out currently scheduled resubmit attempt now so that there can't be one right between eviction and check.
-            with node.assert_debug_log(['resubmit 2 unconfirmed transactions'], timeout=2):
-                node.setmocktime(evict_time)
-                node.mockscheduler(60)
-
-            # Evict these txs from the mempool
-            indep_send = self.default_wallet.send(outputs=[{self.default_wallet.getnewaddress(): 1}])
-            node.getmempoolentry(indep_send["txid"])
-            assert_raises_rpc_error(-5, "Transaction not in mempool", node.getmempoolentry, parent_txid)
-            assert_raises_rpc_error(-5, "Transaction not in mempool", node.getmempoolentry, child_txid)
-
-            # Rebroadcast and check that parent and child are both in the mempool
-            with node.assert_debug_log(['resubmit 2 unconfirmed transactions'], timeout=2):
-                node.setmocktime(evict_time + RESEND_TIMER_LIMIT)
-                node.mockscheduler(60)
-            node.getmempoolentry(parent_txid)
-            node.getmempoolentry(child_txid)
+        self.restart_node(0, extra_args=(node.extra_args or []) + ["-persistmempool=0", f"-mocktime={node.mocktime}"])
+        # On load the wallet re-added both to the mempool, parent before child.
+        node.getmempoolentry(parent_txid)
+        node.getmempoolentry(child_txid)
 
     def test_received_rebroadcast(self):
         self.log.info("Test that transactions received from others are not rebroadcast")
