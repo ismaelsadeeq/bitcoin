@@ -636,6 +636,10 @@ public:
     /** Return true if all conditions for periodically resending transactions are met. */
     bool ShouldResend() const;
     void ResubmitWalletTransactions(node::TxBroadcast broadcast_method, bool force);
+    /** Collect the unconfirmed parents that wtx spends which we did not create and which
+     *  have dropped out of the mempool, so wtx can be submitted together with them as a
+     *  package (the child alone cannot be accepted while such a parent is missing). */
+    std::vector<CTransactionRef> GetDroppedReceivedParents(const CWalletTx& wtx) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     util::Expected<void, WalletError> TransactionCanBeBroadcast(const Txid& txid) const;
     util::Expected<void, WalletError> RebroadcastSingleTransaction(const Txid& txid);
 

@@ -694,6 +694,24 @@ public:
         // that Chain clients do not need to know about.
         return TransactionError::OK == err;
     }
+    bool submitPackage(const std::vector<CTransactionRef>& package, std::string& err_string) override
+    {
+        if (!m_node.mempool) {
+            err_string = "Mempool disabled or missing";
+            return false;
+        }
+        if (package.size() < 2) {
+            // Package acceptance requires a child with its unconfirmed parent(s).
+            err_string = "package must contain at least a parent and a child";
+            return false;
+        }
+        // A valid m_state means the package passed package-level policy; individual
+        // transactions may still have been rejected (acceptance can be partial).
+        const auto result{WITH_LOCK(::cs_main, return ProcessNewPackage(chainman().ActiveChainstate(), *m_node.mempool, package, /*test_accept=*/false, /*client_maxfeerate=*/{}))};
+        if (result.m_state.IsValid()) return true;
+        err_string = result.m_state.ToString();
+        return false;
+    }
     void getTransactionAncestry(const Txid& txid, size_t& ancestors, size_t& cluster_count, size_t* ancestorsize, CAmount* ancestorfees) override
     {
         ancestors = cluster_count = 0;

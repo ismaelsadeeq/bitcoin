@@ -58,6 +58,7 @@
 #include <util/fs_helpers.h>
 #include <util/log.h>
 #include <util/moneystr.h>
+#include <util/overloaded.h>
 #include <util/result.h>
 #include <util/string.h>
 #include <util/time.h>
@@ -1920,6 +1921,21 @@ NodeClock::time_point CWallet::GetDefaultNextResend() { return FastRandomContext
 // broadcast_method=TxBroadcast::MEMPOOL_AND_BROADCAST_TO_ALL force=false, while loading into
 // the mempool (on start, or after import) uses
 // broadcast_method=TxBroadcast::MEMPOOL_NO_BROADCAST force=true.
+std::vector<CTransactionRef> CWallet::GetDroppedReceivedParents(const CWalletTx& wtx) const
+{
+    AssertLockHeld(cs_wallet);
+    std::vector<CTransactionRef> parents;
+    for (const CTxIn& txin : wtx.GetTx()->vin) {
+        auto pit = mapWallet.find(txin.prevout.hash);
+        if (pit == mapWallet.end()) continue;
+        const CWalletTx& parent = pit->second;
+        if (!parent.isUnconfirmed() || parent.InMempool()) continue;
+        if (IsFromMe(*parent.GetTx())) continue; // our own parents are resubmitted in order on their own
+        parents.push_back(parent.GetTx());
+    }
+    return parents;
+}
+
 void CWallet::ResubmitWalletTransactions(node::TxBroadcast broadcast_method, bool force)
 {
     // Don't attempt to resubmit if the wallet is configured to not broadcast,
@@ -1931,25 +1947,69 @@ void CWallet::ResubmitWalletTransactions(node::TxBroadcast broadcast_method, boo
     { // cs_wallet scope
         LOCK(cs_wallet);
 
-        // First filter for the transactions we want to rebroadcast.
-        // We use a set with WalletTxOrderComparator so that rebroadcasting occurs in insertion order
-        std::set<CWalletTx*, WalletTxOrderComparator> to_submit;
-        for (auto& [txid, wtx] : mapWallet) {
-            // Only rebroadcast unconfirmed txs
-            if (!wtx.isUnconfirmed()) continue;
-
-            // Attempt to rebroadcast all txes more than 5 minutes older than
-            // the last block, or all txs if forcing.
-            if (!force && wtx.nTimeReceived > m_best_block_time - 5 * 60) continue;
-
-            // Don't resubmit transactions that weren't created by us.
-            if (!IsFromMe(*wtx.GetTx())) continue;
-            to_submit.insert(&wtx);
+        // Collect the transactions we created that need re-propagating, in insertion
+        // order (WalletTxOrderComparator) so parents precede children. We never
+        // rebroadcast transactions we did not create. For the periodic resend the
+        // caller passes MEMPOOL_AND_BROADCAST_ADDED, so the node re-announces only the
+        // transactions that had actually dropped out of the mempool and were re-added;
+        // a transaction still in the mempool is re-added as a no-op and not relayed,
+        // closing the passive-observer leak from repeated timer announcements.
+        //
+        // Each unit is either a lone transaction, or - when it is a CPFP child whose
+        // received parent also dropped out of the mempool - a package of that parent
+        // plus the child, so the package feerate is evaluated together (the child alone
+        // cannot bring back a parent whose low feerate is below the mempool minimum).
+        using Package = std::vector<CTransactionRef>;
+        std::vector<std::variant<CWalletTx*, std::pair<Package, CWalletTx*>>> to_submit;
+        {
+            std::set<CWalletTx*, WalletTxOrderComparator> candidates;
+            for (auto& [txid, wtx] : mapWallet) {
+                if (!wtx.isUnconfirmed()) continue;
+                // Rebroadcast txs more than 5 minutes older than the last block, or all if forcing.
+                if (!force && wtx.nTimeReceived > m_best_block_time - 5 * 60) continue;
+                if (!IsFromMe(*wtx.GetTx())) continue; // never rebroadcast transactions we did not create
+                candidates.insert(&wtx);
+            }
+            for (auto wtx : candidates) {
+                // When a dropped transaction is a child that spends a received parent
+                // which also dropped, collect that parent so both can be re-added as a
+                // package. Note: opportunistic 1p1c relay carries only a single parent,
+                // so a child with multiple such parents may re-enter our mempool but not
+                // propagate to peers.
+                Package parents;
+                if (!wtx->InMempool()) parents = GetDroppedReceivedParents(*wtx);
+                if (parents.empty()) to_submit.emplace_back(wtx);
+                else to_submit.emplace_back(std::make_pair(std::move(parents), wtx));
+            }
         }
-        // Now try submitting the transactions to the memory pool and (optionally) relay them.
-        for (auto wtx : to_submit) {
-            std::string unused_err_string;
-            if (SubmitTxMemoryPoolAndRelay(*wtx, unused_err_string, broadcast_method)) ++submitted_tx_count;
+
+        // A packaged CPFP child only exists here because it actually dropped, so it
+        // should be announced; map the "broadcast only if added" mode to broadcast,
+        // while preserving a no-broadcast caller (e.g. resubmit on wallet load).
+        const node::TxBroadcast child_method = broadcast_method == node::TxBroadcast::MEMPOOL_AND_BROADCAST_ADDED
+            ? node::TxBroadcast::MEMPOOL_AND_BROADCAST_TO_ALL
+            : broadcast_method;
+
+        // Submit each unit, announcing only our own transaction. A received parent in a
+        // package is never relayed here; peers fetch it via 1p1c relay.
+        for (auto& unit : to_submit) {
+            std::visit(util::Overloaded{
+                [&](CWalletTx* wtx) {
+                    std::string err_string;
+                    if (SubmitTxMemoryPoolAndRelay(*wtx, err_string, broadcast_method)) ++submitted_tx_count;
+                },
+                [&](std::pair<Package, CWalletTx*>& child_pkg) {
+                    Package package = std::move(child_pkg.first);
+                    package.push_back(child_pkg.second->GetTx());
+                    std::string package_err_string;
+                    if (!chain().submitPackage(package, package_err_string)) {
+                        WalletLogPrintf("%s: package resubmit of %s failed: %s\n", __func__,
+                                        child_pkg.second->GetHash().ToString(), package_err_string);
+                    }
+                    std::string err_string;
+                    if (SubmitTxMemoryPoolAndRelay(*child_pkg.second, err_string, child_method)) ++submitted_tx_count;
+                },
+            }, unit);
         }
     } // cs_wallet
 
@@ -1964,7 +2024,11 @@ void MaybeResendWalletTxs(WalletContext& context)
 {
     for (const std::shared_ptr<CWallet>& pwallet : GetWallets(context)) {
         if (!pwallet->ShouldResend()) continue;
-        pwallet->ResubmitWalletTransactions(node::TxBroadcast::MEMPOOL_AND_BROADCAST_TO_ALL, /*force=*/false);
+        // Re-announce only the transactions that have actually dropped out of the
+        // mempool (and so get re-added here); transactions still in the mempool are
+        // not re-broadcast on the timer, which would otherwise leak them to a passive
+        // observer. CPFP children of a dropped received parent are re-added as a package.
+        pwallet->ResubmitWalletTransactions(node::TxBroadcast::MEMPOOL_AND_BROADCAST_ADDED, /*force=*/false);
         pwallet->SetNextResend();
     }
 }
@@ -2171,6 +2235,19 @@ void CWallet::CommitTransaction(
     if (!fBroadcastTransactions) {
         // Don't submit tx to the mempool
         return;
+    }
+
+    // If this transaction spends a received parent that has dropped out of the mempool
+    // (e.g. we are fee-bumping a low-fee payment whose parent already left), the child
+    // cannot be accepted on its own. Submit them together as a package so the package
+    // feerate is evaluated as a whole; the child is relayed below, and peers fetch the
+    // parent via 1p1c relay.
+    if (std::vector<CTransactionRef> package = GetDroppedReceivedParents(*wtx); !package.empty()) {
+        package.push_back(wtx->GetTx());
+        std::string package_err_string;
+        if (!chain().submitPackage(package, package_err_string)) {
+            WalletLogPrintf("CommitTransaction(): package submit failed, %s\n", package_err_string);
+        }
     }
 
     std::string err_string;

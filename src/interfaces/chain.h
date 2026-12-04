@@ -209,6 +209,15 @@ public:
                                       node::TxBroadcast broadcast_method,
                                       std::string& err_string) = 0;
 
+    //! Submit a package of transactions (an unconfirmed parent, or parents, and a
+    //! child that spends them) to the mempool, so the package feerate is evaluated
+    //! together. Used by the wallet to resubmit a CPFP child along with a received
+    //! parent it spends that also dropped out of the mempool: the child alone cannot
+    //! be re-accepted if the low-fee parent is below the mempool minimum. Does not
+    //! relay; the caller relays whatever it wants announced. Returns false if the
+    //! package was not accepted.
+    virtual bool submitPackage(const std::vector<CTransactionRef>& package, std::string& err_string) = 0;
+
     //! Calculate mempool ancestor and cluster counts for the given transaction.
     virtual void getTransactionAncestry(const Txid& txid, size_t& ancestors, size_t& cluster_count, size_t* ancestorsize = nullptr, CAmount* ancestorfees = nullptr) = 0;
 
