@@ -101,13 +101,18 @@ class ResendWalletTransactionsTest(BitcoinTestFramework):
             node.mockscheduler(60)  # Tell scheduler to call MaybeResendWalletTxs now
             assert_equal(int(wtxid, 16) in peer_second.get_invs(), False)
 
-        # Transaction should be rebroadcast approximately 24 hours in the future,
-        # but can range from 12-36. So bump 36 hours to be sure.
+        # A transaction still in the mempool is not re-announced on the timer, even
+        # after 36h. The periodic resend uses MEMPOOL_AND_BROADCAST_ADDED, so the node
+        # relays only transactions that actually dropped and were re-added; an
+        # in-mempool transaction is re-added as a no-op and not broadcast, so a passive
+        # observer cannot link it to us from repeated timer announcements.
         with node.assert_debug_log(['resubmit 1 unconfirmed transactions']):
             node.bumpmocktime(RESEND_TIMER_LIMIT)
             # Tell scheduler to call MaybeResendWalletTxs now.
             node.mockscheduler(60)
-            peer_second.wait_for_broadcast([wtxid])
+            node.syncwithvalidationinterfacequeue()
+        assert_equal(int(wtxid, 16) in peer_second.get_invs(), False)
+        assert txid in node.getrawmempool()
 
         self.generate(node, 1, sync_fun=self.no_op)
 
@@ -128,10 +133,17 @@ class ResendWalletTransactionsTest(BitcoinTestFramework):
         node.getmempoolentry(parent_txid)
         node.getmempoolentry(child_txid)
 
-        self.restart_node(0, extra_args=(node.extra_args or []) + ["-persistmempool=0", f"-mocktime={node.mocktime}"])
-        # On load the wallet re-added both to the mempool, parent before child.
+        self.restart_node(0, extra_args=(node.extra_args or []) + ["-persistmempool=0", "-nowallet", f"-mocktime={node.mocktime}"])
+        assert_equal(node.getrawmempool(), [])
+        # Loading the wallet resubmits its unconfirmed txs in insertion order (parent
+        # before child); the child can only re-enter if the parent was submitted first.
+        node.loadwallet("chained")
         node.getmempoolentry(parent_txid)
         node.getmempoolentry(child_txid)
+
+        # Restore the default wallet for subsequent tests.
+        node.loadwallet(self.default_wallet_name)
+        self.default_wallet = node.get_wallet_rpc(self.default_wallet_name)
 
     def test_received_rebroadcast(self):
         self.log.info("Test that transactions received from others are not rebroadcast")
@@ -192,11 +204,14 @@ class ResendWalletTransactionsTest(BitcoinTestFramework):
 
         self.nodes[0].loadwallet("loading_resubmit")
         mempool = self.nodes[0].getrawmempool()
+        # Only our own tx is resubmitted on load; a received tx is not (IsFromMe gate).
         assert txid1 in mempool
-        assert txid2 in mempool
+        assert txid2 not in mempool
 
         self.nodes[0].loadwallet(self.default_wallet_name)
         self.default_wallet = self.nodes[0].get_wallet_rpc(self.default_wallet_name)
+        # The default wallet created txid2, so loading it resubmits txid2.
+        assert txid2 in self.nodes[0].getrawmempool()
 
         # Send an unrelated transaction to make sure the unconfirmed txs in the wallet are not broadcast
         broadcast_txid = self.default_wallet.sendtoaddress(self.default_wallet.getnewaddress(), 1)
