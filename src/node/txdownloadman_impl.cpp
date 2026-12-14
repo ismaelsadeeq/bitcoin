@@ -51,6 +51,31 @@ void TxDownloadManager::ReceivedNotFound(NodeId nodeid, const std::vector<GenTxi
 {
     m_impl->ReceivedNotFound(nodeid, gtxids);
 }
+bool TxDownloadManager::AddTxChainAnnouncement(NodeId peer, const TxChainInv& chain, std::chrono::microseconds now)
+{
+    return m_impl->AddTxChainAnnouncement(peer, chain, now);
+}
+std::vector<TxChainInv> TxDownloadManager::GetTxChainRequestsToSend(NodeId nodeid, std::chrono::microseconds current_time,
+                                                                   std::vector<Wtxid>& child_getdata)
+{
+    return m_impl->GetTxChainRequestsToSend(nodeid, current_time, child_getdata);
+}
+void TxDownloadManager::ReceivedTxChainChild(NodeId nodeid, const CTransactionRef& child, bool missing_inputs)
+{
+    m_impl->ReceivedTxChainChild(nodeid, child, missing_inputs);
+}
+void TxDownloadManager::ReceivedTxChainChildNotFound(NodeId nodeid, const Wtxid& child)
+{
+    m_impl->ReceivedTxChainChildNotFound(nodeid, child);
+}
+void TxDownloadManager::ReceivedTxChainNotFound(NodeId nodeid, const std::vector<TxChainInv>& chains)
+{
+    m_impl->ReceivedTxChainNotFound(nodeid, chains);
+}
+bool TxDownloadManager::ReceivedTxChainTxns(NodeId nodeid, const TxChainInv& received)
+{
+    return m_impl->ReceivedTxChainTxns(nodeid, received);
+}
 void TxDownloadManager::MempoolAcceptedTx(const CTransactionRef& tx)
 {
     m_impl->MempoolAcceptedTx(tx);
@@ -149,6 +174,13 @@ bool TxDownloadManagerImpl::AlreadyHaveTx(const GenTxid& gtxid, bool include_rec
     return RecentRejectsFilter().contains(hash) || std::visit([&](const auto& id) { return m_mempool.exists(id); }, gtxid);
 }
 
+bool TxDownloadManagerImpl::AlreadyHaveTxChain(const TxChainInv& chain)
+{
+    const Wtxid& child{chain.wtxids.back()};
+    if (m_mempool.exists(child)) return true;
+    return RecentConfirmedTransactionsFilter().contains(child.ToUint256());
+}
+
 void TxDownloadManagerImpl::ConnectedPeer(NodeId nodeid, const TxDownloadConnectionInfo& info)
 {
     // If already connected (shouldn't happen in practice), exit early.
@@ -162,6 +194,7 @@ void TxDownloadManagerImpl::DisconnectedPeer(NodeId nodeid)
 {
     m_orphanage->EraseForPeer(nodeid);
     m_txrequest.DisconnectedPeer(nodeid);
+    m_txchainrequest.DisconnectedPeer(nodeid);
 
     if (auto it = m_peer_info.find(nodeid); it != m_peer_info.end()) {
         if (it->second.m_connection_info.m_wtxid_relay) m_num_wtxid_peers -= 1;
@@ -295,6 +328,92 @@ void TxDownloadManagerImpl::ReceivedNotFound(NodeId nodeid, const std::vector<Ge
         // completed in TxRequestTracker.
         m_txrequest.ReceivedResponse(nodeid, gtxid.ToUint256());
     }
+}
+
+
+bool TxDownloadManagerImpl::AddTxChainAnnouncement(NodeId peer, const TxChainInv& chain, std::chrono::microseconds now)
+{
+    if (AlreadyHaveTxChain(chain)) return true;
+
+    auto it = m_peer_info.find(peer);
+    if (it == m_peer_info.end()) return false;
+    const auto& info = it->second.m_connection_info;
+    if (!info.m_relay_permissions && m_txchainrequest.Count(peer) >= MAX_PEER_PKG_ANNOUNCEMENTS) {
+        // Too many queued chain announcements for this peer.
+        return false;
+    }
+    // Same delays as AddTxAnnouncement, counted separately for chains.
+    auto delay{0us};
+    if (!info.m_preferred) delay += NONPREF_PEER_TX_DELAY;
+    const bool overloaded = !info.m_relay_permissions && m_txchainrequest.CountInFlight(peer) >= MAX_PEER_TX_REQUEST_IN_FLIGHT;
+    if (overloaded) delay += OVERLOADED_PEER_TX_DELAY;
+
+    m_txchainrequest.ReceivedInv(peer, chain, info.m_preferred, now + delay);
+    return false;
+}
+
+std::vector<TxChainInv> TxDownloadManagerImpl::GetTxChainRequestsToSend(NodeId nodeid, std::chrono::microseconds current_time,
+                                                                       std::vector<Wtxid>& child_getdata)
+{
+    std::vector<TxChainInv> requests;
+    // Chains escalated to a full request (after a child-alone request) go first, then new requests.
+    for (const TxChainInv& chain : m_txchainrequest.GetFullToSend(nodeid, current_time + GETDATA_TX_INTERVAL)) {
+        if (AlreadyHaveTxChain(chain)) { m_txchainrequest.Forget(chain.GetId()); continue; }
+        requests.push_back(chain);
+    }
+    for (const TxChainInv& chain : m_txchainrequest.GetRequestable(nodeid, current_time)) {
+        if (AlreadyHaveTxChain(chain)) { m_txchainrequest.Forget(chain.GetId()); continue; }
+        // If we already hold the child's last unconfirmed ancestor (in the mempool or recently
+        // confirmed), fetch the child alone with getdata; otherwise request the whole chain with
+        // gettxchain (so the txchaintxns reply is identified by the chain's own id).
+        const Wtxid& last_ancestor{chain.wtxids[chain.wtxids.size() - 2]};
+        const bool have_ancestor{m_mempool.exists(last_ancestor) || RecentConfirmedTransactionsFilter().contains(last_ancestor.ToUint256())};
+        m_txchainrequest.Requested(nodeid, chain, /*child_only=*/have_ancestor, current_time + GETDATA_TX_INTERVAL);
+        if (have_ancestor) {
+            child_getdata.push_back(chain.wtxids.back());
+        } else {
+            requests.push_back(chain);
+        }
+    }
+    return requests;
+}
+
+void TxDownloadManagerImpl::ReceivedTxChainChild(NodeId nodeid, const CTransactionRef& child, bool missing_inputs)
+{
+    for (const TxChainInv& chain : m_txchainrequest.ChildOnlyRequests(nodeid, child->GetWitnessHash())) {
+        if (missing_inputs) {
+            // An ancestor left our mempool after we chose the child-alone path: fetch the whole chain.
+            m_txchainrequest.ToFull(nodeid, chain.GetId());
+        } else {
+            // Accepted, or rejected for a reason the ancestors cannot fix: done with this peer.
+            m_txchainrequest.ReceivedResponse(nodeid, chain.GetId());
+        }
+    }
+}
+
+void TxDownloadManagerImpl::ReceivedTxChainChildNotFound(NodeId nodeid, const Wtxid& child)
+{
+    // The peer did not serve the child we asked for alone: escalate to the whole chain so the request
+    // moves on (served, or txchainnf to the next announcer) instead of stalling until it times out.
+    for (const TxChainInv& chain : m_txchainrequest.ChildOnlyRequests(nodeid, child)) {
+        m_txchainrequest.ToFull(nodeid, chain.GetId());
+    }
+}
+
+void TxDownloadManagerImpl::ReceivedTxChainNotFound(NodeId nodeid, const std::vector<TxChainInv>& chains)
+{
+    for (const auto& chain : chains) m_txchainrequest.ReceivedResponse(nodeid, chain.GetId());
+}
+
+bool TxDownloadManagerImpl::ReceivedTxChainTxns(NodeId nodeid, const TxChainInv& received)
+{
+    const TxChainId id{received.GetId()};
+    // Ignore a txchaintxns we did not request from this peer, or no longer wait for.
+    if (!m_txchainrequest.IsRequestedFrom(nodeid, id)) return false;
+    // The chain id commits to every wtxid, so the validation result holds for every announcement of
+    // the chain: stop requesting it from any announcer.
+    m_txchainrequest.Forget(id);
+    return !AlreadyHaveTxChain(received);
 }
 
 std::optional<PackageToValidate> TxDownloadManagerImpl::Find1P1CPackage(const CTransactionRef& ptx, NodeId nodeid)

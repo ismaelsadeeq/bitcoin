@@ -247,6 +247,20 @@ public:
         m_tracker.RequestedTx(peer, TXHASHES[txhash], exptime);
     }
 
+    void RequestedTxAgain(int peer, int txhash, std::chrono::microseconds exptime)
+    {
+        // Apply to naive structure: if a REQUESTED announcement exists for peer/txhash, change its expiry.
+        if (m_announcements[txhash][peer].m_state == State::REQUESTED) {
+            m_announcements[txhash][peer].m_time = exptime;
+        }
+
+        // Add event so that AdvanceToEvent can quickly jump to the point where its exptime passes.
+        if (exptime > m_now) m_events.push(exptime);
+
+        // Call TxRequestTracker's implementation.
+        m_tracker.RequestedTxAgain(peer, TXHASHES[txhash], exptime);
+    }
+
     void ReceivedResponse(int peer, int txhash)
     {
         // Apply to naive structure: convert anything to COMPLETED.
@@ -330,6 +344,13 @@ public:
                 }
             }
             assert(m_tracker.Count(peer) == tracked);
+            std::vector<uint256> announced;
+            m_tracker.GetAnnounced(peer, announced);
+            assert(announced.size() == tracked);
+            for (const auto& txhash : announced) {
+                const auto it{std::find(std::begin(TXHASHES), std::end(TXHASHES), txhash)};
+                assert(it != std::end(TXHASHES) && m_announcements[it - std::begin(TXHASHES)][peer].m_state != State::NOTHING);
+            }
             assert(m_tracker.CountInFlight(peer) == inflight);
             assert(m_tracker.CountCandidates(peer) == candidates);
             total += tracked;
@@ -351,7 +372,7 @@ FUZZ_TARGET(txrequest)
     // Decode the input as a sequence of instructions with parameters
     auto it = buffer.begin();
     while (it != buffer.end()) {
-        int cmd = *(it++) % 12;
+        int cmd = *(it++) % 13;
         int peer, txidnum, delaynum;
         switch (cmd) {
         case 0: // Make time jump to the next event (m_time of CANDIDATE or REQUESTED)
@@ -402,6 +423,12 @@ FUZZ_TARGET(txrequest)
         case 11: // No longer need tx by one type of identifier
             txidnum = it == buffer.end() ? 0 : *(it++);
             tester.ForgetTxHashOfType(txidnum % MAX_TXHASHES, (txidnum / MAX_TXHASHES) & 1);
+            break;
+        case 12: // Requested tx from peer again
+            peer = it == buffer.end() ? 0 : *(it++) % MAX_PEERS;
+            txidnum = it == buffer.end() ? 0 : *(it++);
+            delaynum = it == buffer.end() ? 0 : *(it++);
+            tester.RequestedTxAgain(peer, txidnum % MAX_TXHASHES, tester.Now() + DELAYS[delaynum]);
             break;
         default:
             AssertUnreachable();

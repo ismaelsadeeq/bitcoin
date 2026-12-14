@@ -8,6 +8,7 @@
 #include <net.h>
 #include <node/txorphanage.h>
 #include <policy/packages.h>
+#include <protocol.h>
 #include <util/not_null.h>
 
 #include <cstdint>
@@ -18,6 +19,8 @@ class CRollingBloomFilter;
 class CTxMemPool;
 class GenTxid;
 class TxRequestTracker;
+struct MempoolAcceptResult;
+struct PackageMempoolAcceptResult;
 namespace node {
 class TxDownloadManagerImpl;
 
@@ -29,6 +32,10 @@ inline constexpr int32_t MAX_PEER_TX_REQUEST_IN_FLIGHT = 100;
  *  rate (by our own policy, see DEFAULT_TX_SEND_RATE) for several minutes, while not receiving
  *  the actual transaction (from any peer) in response to requests for them. */
 inline constexpr int32_t MAX_PEER_TX_ANNOUNCEMENTS = 5000;
+/** Maximum number of packages announced with pkginv to consider for requesting, per peer. Lower than
+ *  MAX_PEER_TX_ANNOUNCEMENTS: a peer announces only some of its transactions in packages, and each
+ *  package announcement takes about three times the memory of a transaction announcement. */
+inline constexpr int32_t MAX_PEER_PKG_ANNOUNCEMENTS = 1000;
 /** How long to delay requesting transactions via txids, if we have wtxid-relaying peers */
 inline constexpr auto TXID_RELAY_DELAY{2s};
 /** How long to delay requesting transactions from non-preferred peers */
@@ -42,6 +49,8 @@ struct TxDownloadOptions {
     const CTxMemPool& m_mempool;
     /** Instantiate TxRequestTracker as deterministic (used for tests). */
     bool m_deterministic_txrequest{false};
+    /** Keep orphan transactions; otherwise each is dropped on arrival (used for tests). */
+    bool m_keep_orphans{true};
 };
 struct TxDownloadConnectionInfo {
     /** Whether this peer is preferred for transaction download. */
@@ -141,6 +150,36 @@ public:
 
     /** Should be called when a notfound for a tx has been received. */
     void ReceivedNotFound(NodeId nodeid, const std::vector<GenTxid>& gtxids);
+
+    /** Consider requesting this chain from the peer. Called on a txchaininv entry. Returns true if we
+     * already have it (its child in the mempool or recently confirmed). Ignored if the peer has too
+     * many chain announcements tracked already. The request is scheduled with the usual delays and
+     * fetched later through GetTxChainRequestsToSend, which rotates to the next announcer on timeout. */
+    bool AddTxChainAnnouncement(NodeId peer, const TxChainInv& chain, std::chrono::microseconds now);
+
+    /** Get chains to request now. A chain whose last unconfirmed ancestor we already hold is requested
+     * child alone: its child wtxid is appended to `child_getdata`, to be fetched with getdata. The rest
+     * are returned to request whole with gettxchain (so a txchaintxns reply names them by chain id).
+     * Each counts as requested and expires GETDATA_TX_INTERVAL after this call; chains we already have
+     * are forgotten instead of returned. */
+    std::vector<TxChainInv> GetTxChainRequestsToSend(NodeId nodeid, std::chrono::microseconds current_time,
+                                                     std::vector<Wtxid>& child_getdata);
+
+    /** Resolve a child-alone chain request answered by this transaction: on missing inputs (an ancestor
+     * left the mempool) escalate to a full gettxchain request, otherwise mark this peer done with it. */
+    void ReceivedTxChainChild(NodeId nodeid, const CTransactionRef& child, bool missing_inputs);
+
+    /** A NOTFOUND answered a child-alone chain request: escalate it to a full gettxchain. */
+    void ReceivedTxChainChildNotFound(NodeId nodeid, const Wtxid& child);
+
+    /** Should be called when a txchainnotfound has been received. Marks the peer done with these chains
+     * so that other announcers are asked. */
+    void ReceivedTxChainNotFound(NodeId nodeid, const std::vector<TxChainInv>& chains);
+
+    /** Should be called when a txchaintxns has been received. Returns true if we requested this exact
+     * chain from this peer and it should be validated; the chain is then forgotten so it is not
+     * requested again. Returns false to ignore an unsolicited or stale txchaintxns. */
+    bool ReceivedTxChainTxns(NodeId nodeid, const TxChainInv& received);
 
     /** Respond to successful transaction submission to mempool */
     void MempoolAcceptedTx(const CTransactionRef& tx);

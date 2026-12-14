@@ -1955,6 +1955,84 @@ class msg_feature:
         return f"msg_feature(feature_id={self.feature_id}, data={self.feature_data.hex()})"
 
 
+PKGRELAY_TXCHAIN_FEATURE = "github.com/instagibbs/bitcoin/pkgrelay-txchain/draft1"
+
+
+class TxChainInv:
+    """A linear chain (N1, ..., Nk, C) by the ordered wtxids of its transactions."""
+    __slots__ = ("wtxids",)
+
+    def __init__(self, wtxids=None):
+        self.wtxids = wtxids if wtxids is not None else []
+
+    def deserialize(self, f):
+        self.wtxids = deser_uint256_vector(f)
+
+    def serialize(self):
+        return ser_uint256_vector(self.wtxids)
+
+    def get_id(self):
+        """The chain id: SHA256 tagged "PkgRelayTxChain" of the ordered member wtxids."""
+        tag = sha256(b"PkgRelayTxChain")
+        return uint256_from_str(sha256(tag + tag + b"".join(ser_uint256(w) for w in self.wtxids)))
+
+    def __eq__(self, other):
+        return isinstance(other, TxChainInv) and self.wtxids == other.wtxids
+
+    def __repr__(self):
+        return f"TxChainInv(wtxids={[f'{w:064x}' for w in self.wtxids]})"
+
+
+class msg_txchaininv:
+    __slots__ = ("chains",)
+    msgtype = b"txchaininv"
+
+    def __init__(self, chains=None):
+        self.chains = chains if chains is not None else []
+
+    def deserialize(self, f):
+        self.chains = deser_vector(f, TxChainInv)
+
+    def serialize(self):
+        return ser_vector(self.chains)
+
+    def __repr__(self):
+        return f"msg_txchaininv(chains={self.chains!r})"
+
+
+class msg_gettxchain(msg_txchaininv):
+    __slots__ = ()
+    msgtype = b"gettxchain"
+
+    def __repr__(self):
+        return f"msg_gettxchain(chains={self.chains!r})"
+
+
+class msg_txchainnotfound(msg_txchaininv):
+    __slots__ = ()
+    msgtype = b"txchainnf"
+
+    def __repr__(self):
+        return f"msg_txchainnotfound(chains={self.chains!r})"
+
+
+class msg_txchaintxns:
+    __slots__ = ("txns",)
+    msgtype = b"txchaintxns"
+
+    def __init__(self, txns=None):
+        self.txns = txns if txns is not None else []
+
+    def deserialize(self, f):
+        self.txns = deser_vector(f, CTransaction)
+
+    def serialize(self):
+        return ser_vector(self.txns, "serialize_with_witness")
+
+    def __repr__(self):
+        return f"msg_txchaintxns(txns={self.txns!r})"
+
+
 class TestFrameworkScript(unittest.TestCase):
     def test_addrv2_encode_decode(self):
         def check_addrv2(ip, net):

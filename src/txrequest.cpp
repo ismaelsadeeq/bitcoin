@@ -599,6 +599,14 @@ public:
         }
     }
 
+    void GetAnnounced(NodeId peer, std::vector<uint256>& result_txhashes) const
+    {
+        const auto& index = m_index.get<ByPeer>();
+        for (auto it = index.lower_bound(ByPeerView{peer, false, uint256::ZERO}); it != index.end() && it->m_peer == peer; ++it) {
+            result_txhashes.push_back(it->m_gtxid.ToUint256());
+        }
+    }
+
     void ReceivedInv(NodeId peer, const GenTxid& gtxid, bool preferred,
                      std::chrono::microseconds reqtime)
     {
@@ -693,6 +701,14 @@ public:
         });
     }
 
+    void RequestedTxAgain(NodeId peer, const uint256& txhash, std::chrono::microseconds expiry)
+    {
+        // A REQUESTED announcement is never CANDIDATE_BEST.
+        auto it = m_index.get<ByPeer>().find(ByPeerView{peer, false, txhash});
+        if (it == m_index.get<ByPeer>().end() || it->GetState() != State::REQUESTED) return;
+        Modify<ByPeer>(it, [expiry](Announcement& ann) { ann.m_time = expiry; });
+    }
+
     void ReceivedResponse(NodeId peer, const uint256& txhash)
     {
         // We need to search the ByPeer index for both (peer, false, txhash) and (peer, true, txhash).
@@ -748,6 +764,7 @@ size_t TxRequestTracker::CountCandidates(NodeId peer) const { return m_impl->Cou
 size_t TxRequestTracker::Count(NodeId peer) const { return m_impl->Count(peer); }
 size_t TxRequestTracker::Size() const { return m_impl->Size(); }
 void TxRequestTracker::GetCandidatePeers(const uint256& txhash, std::vector<NodeId>& result_peers) const { return m_impl->GetCandidatePeers(txhash, result_peers); }
+void TxRequestTracker::GetAnnounced(NodeId peer, std::vector<uint256>& result_txhashes) const { return m_impl->GetAnnounced(peer, result_txhashes); }
 void TxRequestTracker::SanityCheck() const { m_impl->SanityCheck(); }
 
 void TxRequestTracker::PostGetRequestableSanityCheck(std::chrono::microseconds now) const
@@ -764,6 +781,11 @@ void TxRequestTracker::ReceivedInv(NodeId peer, const GenTxid& gtxid, bool prefe
 void TxRequestTracker::RequestedTx(NodeId peer, const uint256& txhash, std::chrono::microseconds expiry)
 {
     m_impl->RequestedTx(peer, txhash, expiry);
+}
+
+void TxRequestTracker::RequestedTxAgain(NodeId peer, const uint256& txhash, std::chrono::microseconds expiry)
+{
+    m_impl->RequestedTxAgain(peer, txhash, expiry);
 }
 
 void TxRequestTracker::ReceivedResponse(NodeId peer, const uint256& txhash)

@@ -10,6 +10,7 @@
 #include <consensus/validation.h>
 #include <kernel/chain.h>
 #include <net.h>
+#include <node/txchainrequest.h>
 #include <node/txorphanage.h>
 #include <primitives/transaction.h>
 #include <policy/packages.h>
@@ -27,6 +28,9 @@ public:
     std::unique_ptr<TxOrphanage> m_orphanage;
     /** Tracks candidates for requesting and downloading transaction data. */
     TxRequestTracker m_txrequest;
+
+    /** Tracks txchaininv announcements and decides which announcer to request each chain from, and when. */
+    TxChainRequestTracker m_txchainrequest;
 
     /**
      * Filter for transactions that were recently rejected by the mempool.
@@ -134,8 +138,10 @@ public:
     TxDownloadManagerImpl(const TxDownloadOptions& options)
         : m_mempool{options.m_mempool},
           m_rng{options.m_deterministic_txrequest},
-          m_orphanage{MakeTxOrphanage()},
-          m_txrequest{options.m_deterministic_txrequest}
+          // Without orphans, one weight unit per peer (zero is not allowed) trims each on arrival.
+          m_orphanage{options.m_keep_orphans ? MakeTxOrphanage() : MakeTxOrphanage(DEFAULT_MAX_ORPHANAGE_LATENCY_SCORE, /*reserved_peer_usage=*/1)},
+          m_txrequest{options.m_deterministic_txrequest},
+          m_txchainrequest{options.m_deterministic_txrequest}
     {}
 
     struct PeerInfo {
@@ -165,6 +171,9 @@ public:
      *  */
     bool AlreadyHaveTx(const GenTxid& gtxid, bool include_reconsiderable);
 
+    /** Whether we need not download a chain, because its child is in the mempool or recently confirmed. */
+    bool AlreadyHaveTxChain(const TxChainInv& chain);
+
     void ConnectedPeer(NodeId nodeid, const TxDownloadConnectionInfo& info);
     void DisconnectedPeer(NodeId nodeid);
 
@@ -178,6 +187,14 @@ public:
 
     /** Marks a tx as ReceivedResponse in txrequest. */
     void ReceivedNotFound(NodeId nodeid, const std::vector<GenTxid>& gtxids);
+
+    bool AddTxChainAnnouncement(NodeId peer, const TxChainInv& chain, std::chrono::microseconds now);
+    std::vector<TxChainInv> GetTxChainRequestsToSend(NodeId nodeid, std::chrono::microseconds current_time,
+                                                     std::vector<Wtxid>& child_getdata);
+    void ReceivedTxChainChild(NodeId nodeid, const CTransactionRef& child, bool missing_inputs);
+    void ReceivedTxChainChildNotFound(NodeId nodeid, const Wtxid& child);
+    void ReceivedTxChainNotFound(NodeId nodeid, const std::vector<TxChainInv>& chains);
+    bool ReceivedTxChainTxns(NodeId nodeid, const TxChainInv& received);
 
     /** Look for a child of this transaction in the orphanage to form a 1-parent-1-child package,
      * skipping any combinations that have already been tried. Return the resulting package along with

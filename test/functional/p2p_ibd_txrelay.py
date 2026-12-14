@@ -4,7 +4,7 @@
 # file COPYING or http://www.opensource.org/licenses/mit-license.php.
 """Test transaction relay behavior during IBD:
 - Set fee filters to MAX_MONEY
-- Don't request transactions
+- Don't request transactions or packages
 - Ignore all transaction messages
 """
 

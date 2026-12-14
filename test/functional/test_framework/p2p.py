@@ -44,6 +44,11 @@ from test_framework.messages import (
     msg_cfilter,
     msg_cmpctblock,
     msg_feature,
+    msg_txchaininv,
+    msg_gettxchain,
+    msg_txchainnotfound,
+    msg_txchaintxns,
+    PKGRELAY_TXCHAIN_FEATURE,
     msg_feefilter,
     msg_filteradd,
     msg_filterclear,
@@ -145,6 +150,10 @@ MESSAGEMAP = {
     b"merkleblock": msg_merkleblock,
     b"notfound": msg_notfound,
     b"ping": msg_ping,
+    b"txchaininv": msg_txchaininv,
+    b"gettxchain": msg_gettxchain,
+    b"txchainnf": msg_txchainnotfound,
+    b"txchaintxns": msg_txchaintxns,
     b"pong": msg_pong,
     b"sendaddrv2": msg_sendaddrv2,
     b"sendcmpct": msg_sendcmpct,
@@ -466,7 +475,7 @@ class P2PInterface(P2PConnection):
 
     Individual testcases should subclass this and override the on_* methods
     if they want to alter message handling behaviour."""
-    def __init__(self, support_addrv2=False, wtxidrelay=True):
+    def __init__(self, support_addrv2=False, wtxidrelay=True, pkgrelay=False, txchainrelay=False):
         super().__init__()
 
         # Track number of messages of each type received.
@@ -488,6 +497,12 @@ class P2PInterface(P2PConnection):
 
         # If the peer supports wtxid-relay
         self.wtxidrelay = wtxidrelay
+
+        # If the peer supports 1-parent-1-child package relay
+        self.pkgrelay = pkgrelay
+
+        # If the peer supports linear chain package relay
+        self.txchainrelay = txchainrelay
 
     def peer_connect_send_version(self, services):
         # Send a version msg
@@ -565,6 +580,10 @@ class P2PInterface(P2PConnection):
     def on_mempool(self, message): pass
     def on_merkleblock(self, message): pass
     def on_notfound(self, message): pass
+    def on_txchaininv(self, message): pass
+    def on_gettxchain(self, message): pass
+    def on_txchainnotfound(self, message): pass
+    def on_txchaintxns(self, message): pass
     def on_pong(self, message): pass
     def on_sendaddrv2(self, message): pass
     def on_sendcmpct(self, message): pass
@@ -598,6 +617,8 @@ class P2PInterface(P2PConnection):
             self.send_without_ping(msg_wtxidrelay())
         if self.support_addrv2:
             self.send_without_ping(msg_sendaddrv2())
+        if message.nVersion >= 70017 and self.txchainrelay:
+            self.send_without_ping(msg_feature(PKGRELAY_TXCHAIN_FEATURE))
         self.send_without_ping(msg_verack())
         self.nServices = message.nServices
         self.relay = message.relay

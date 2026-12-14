@@ -6,6 +6,7 @@
 #ifndef BITCOIN_PROTOCOL_H
 #define BITCOIN_PROTOCOL_H
 
+#include <attributes.h>
 #include <kernel/messagestartchars.h> // IWYU pragma: export
 #include <netaddress.h>
 #include <primitives/transaction.h>
@@ -15,6 +16,7 @@
 #include <util/time.h>
 
 #include <array>
+#include <compare>
 #include <cstdint>
 #include <limits>
 #include <string>
@@ -268,6 +270,17 @@ inline constexpr const char* SENDTXRCNCL{"sendtxrcncl"};
  * BIP 434 Peer feature negotiation
  */
 inline constexpr const char* FEATURE{"feature"};
+/**
+ * Announces linear unconfirmed transaction chains (N1, ..., Nk, C) as ordered wtxid lists.
+ * Only exchanged with peers that negotiated NetMsgFeature::PKGRELAY_TXCHAIN.
+ */
+inline constexpr const char* TXCHAININV{"txchaininv"};
+/** Requests the missing suffix (or whole) of an announced chain by ordered wtxids. */
+inline constexpr const char* GETTXCHAIN{"gettxchain"};
+/** The ordered transactions of one requested chain or suffix. */
+inline constexpr const char* TXCHAINTXNS{"txchaintxns"};
+/** Lists requested chains that were not served. (Kept within the 12-byte message-type field.) */
+inline constexpr const char* TXCHAINNOTFOUND{"txchainnf"};
 }; // namespace NetMsgType
 
 /** All known message types (see above). Keep this in the same order as the list of messages above. */
@@ -308,14 +321,29 @@ inline const std::array ALL_NET_MESSAGE_TYPES{std::to_array<std::string>({
     NetMsgType::WTXIDRELAY,
     NetMsgType::SENDTXRCNCL,
     NetMsgType::FEATURE,
+    NetMsgType::TXCHAININV,
+    NetMsgType::GETTXCHAIN,
+    NetMsgType::TXCHAINTXNS,
+    NetMsgType::TXCHAINNOTFOUND,
 })};
 
 inline constexpr size_t MAX_FEATUREID_LENGTH{80};
 inline constexpr size_t MAX_FEATUREDATA_LENGTH{512};
 
 namespace NetMsgFeature {
-//inline constexpr std::string_view FOO{"BIP-FOO"};
+/** Relay of linear transaction chains through txchaininv, gettxchain, txchaintxns and txchainnotfound. Requires wtxidrelay. */
+inline constexpr std::string_view PKGRELAY_TXCHAIN{"github.com/instagibbs/bitcoin/pkgrelay-txchain/draft1"};
 }
+
+/** Minimum and maximum number of transactions in one relayed chain (N1..Nk, C). */
+inline constexpr unsigned int MIN_TXCHAIN_LEN{2};
+inline constexpr unsigned int MAX_TXCHAIN_LEN{16};
+/** Maximum total virtual size of one relayed chain, bounding a txchaintxns message. */
+inline constexpr int64_t MAX_TXCHAIN_VSIZE{16000};
+/** Maximum number of chains announced in one txchaininv message. */
+inline constexpr unsigned int MAX_TXCHAININV_SZ{64};
+/** Maximum number of requests in a gettxchain or txchainnotfound message. */
+inline constexpr unsigned int MAX_GETTXCHAIN_SZ{32};
 
 /** nServices flags */
 enum ServiceFlags : uint64_t {
@@ -547,5 +575,31 @@ public:
 
 /** Convert a TX/WITNESS_TX/WTX CInv to a GenTxid. */
 GenTxid ToGenTxid(const CInv& inv);
+
+/** Identifier of a chain announced with txchaininv (see TxChainInv::GetId), not to be taken for a wtxid.
+ *  Commits to the exact ordered list of member wtxids, so a reordered announcement has a different id
+ *  and cannot poison the reject cache of an honest chain. */
+class TxChainId
+{
+    uint256 m_hash;
+
+public:
+    explicit TxChainId(const uint256& hash) : m_hash{hash} {}
+    const uint256& ToUint256() const LIFETIMEBOUND { return m_hash; }
+    std::string ToString() const { return m_hash.ToString(); }
+    bool operator==(const TxChainId&) const = default;
+    std::strong_ordering operator<=>(const TxChainId&) const = default;
+};
+
+/** txchaininv, gettxchain and txchainnotfound entry: a linear chain (N1, ..., Nk, C) by ordered wtxids.
+ *  Callers must enforce MIN_TXCHAIN_LEN..MAX_TXCHAIN_LEN on the number of wtxids. */
+struct TxChainInv {
+    std::vector<Wtxid> wtxids;
+
+    SERIALIZE_METHODS(TxChainInv, obj) { READWRITE(obj.wtxids); }
+
+    /** Identifier of the chain, committing to the wtxids in their exact topological order. */
+    TxChainId GetId() const;
+};
 
 #endif // BITCOIN_PROTOCOL_H

@@ -32,6 +32,7 @@
 #include <netmessagemaker.h>
 #include <node/blockstorage.h>
 #include <node/connection_types.h>
+#include <node/pkgrelay.h>
 #include <node/protocol_version.h>
 #include <node/timeoffsets.h>
 #include <node/txdownloadman.h>
@@ -286,6 +287,10 @@ struct Peer {
 
     /** Whether this peer relays txs via wtxid */
     std::atomic<bool> m_wtxid_relay{false};
+    /** Whether we relay linear transaction chains with this peer (NetMsgFeature::PKGRELAY_TXCHAIN).
+     *  Negotiated and gated exactly like m_pkgrelay: set when we offer it and the peer advertises it
+     *  before verack, cleared at verack unless both sides relay transactions by wtxid. */
+    std::atomic<bool> m_txchainrelay{false};
     /** The feerate in the most recent BIP133 `feefilter` message sent to the peer.
      *  It is *not* a p2p protocol violation for the peer to send us
      *  transactions with a lower fee rate than this. See BIP133. */
@@ -311,6 +316,7 @@ struct Peer {
          *  constructing the `inv` message. We use the mempool to sort transactions
          *  in dependency order before relay, so this does not have to be sorted. */
         std::vector<Wtxid> m_tx_inventory_to_send GUARDED_BY(m_tx_inventory_mutex);
+        node::TxChainFallback m_txchain_fallback GUARDED_BY(m_tx_inventory_mutex);
         /** Whether the peer has requested us to send our complete mempool. Only
          *  permitted if the peer has NetPermissionFlags::Mempool or we advertise
          *  NODE_BLOOM. See BIP35. */
@@ -395,6 +401,8 @@ struct Peer {
     Mutex m_getdata_requests_mutex;
     /** Work queue of items requested by this peer **/
     std::deque<CInv> m_getdata_requests GUARDED_BY(m_getdata_requests_mutex);
+    /** Work queue of chains requested by this peer through gettxchain **/
+    std::deque<TxChainInv> m_gettxchain_requests GUARDED_BY(m_getdata_requests_mutex);
 
     /** Time of the last getheaders message to this peer */
     NodeClock::time_point m_last_getheaders_timestamp GUARDED_BY(NetEventsInterface::g_msgproc_mutex){};
@@ -576,7 +584,7 @@ public:
 
     /** Overridden from CValidationInterface. */
     void ActiveTipChange(const CBlockIndex& new_tip, bool) override
-        EXCLUSIVE_LOCKS_REQUIRED(!m_tx_download_mutex);
+        EXCLUSIVE_LOCKS_REQUIRED(!m_tx_download_mutex, !m_rejected_txchains_mutex);
     void BlockConnected(const ChainstateRole& role, const std::shared_ptr<const CBlock>& pblock, const CBlockIndex* pindexConnected) override
         EXCLUSIVE_LOCKS_REQUIRED(!m_tx_download_mutex);
     void BlockDisconnected(const std::shared_ptr<const CBlock> &block, const CBlockIndex* pindex) override
@@ -593,7 +601,7 @@ public:
     void FinalizeNode(const CNode& node) override EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex, !m_headers_presync_mutex, !m_tx_download_mutex);
     bool HasAllDesirableServiceFlags(ServiceFlags services) const override;
     bool ProcessMessages(CNode& node, std::atomic<bool>& interrupt) override
-        EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex, !m_most_recent_block_mutex, !m_headers_presync_mutex, g_msgproc_mutex, !m_tx_download_mutex, !m_inv_to_send_mutex);
+        EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex, !m_most_recent_block_mutex, !m_headers_presync_mutex, g_msgproc_mutex, !m_tx_download_mutex, !m_inv_to_send_mutex, !m_rejected_txchains_mutex);
     bool SendMessages(CNode& node) override
         EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex, !m_most_recent_block_mutex, g_msgproc_mutex, !m_tx_download_mutex, !m_inv_to_send_mutex);
 
@@ -622,7 +630,7 @@ public:
 private:
     void ProcessMessage(Peer& peer, CNode& pfrom, const std::string& msg_type, DataStream& vRecv, NodeClock::time_point time_received,
                         const std::atomic<bool>& interruptMsgProc)
-        EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex, !m_most_recent_block_mutex, !m_headers_presync_mutex, g_msgproc_mutex, !m_tx_download_mutex, !m_inv_to_send_mutex);
+        EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex, !m_most_recent_block_mutex, !m_headers_presync_mutex, g_msgproc_mutex, !m_tx_download_mutex, !m_inv_to_send_mutex, !m_rejected_txchains_mutex);
 
     /** Consider evicting an outbound peer based on the amount of time they've been behind our tip */
     void ConsiderEviction(CNode& pto, Peer& peer, std::chrono::seconds time_in_seconds) EXCLUSIVE_LOCKS_REQUIRED(cs_main, g_msgproc_mutex);
@@ -710,6 +718,15 @@ private:
      */
     void ProcessPackageResult(const node::PackageToValidate& package_to_validate, const PackageMempoolAcceptResult& package_result)
         EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex, g_msgproc_mutex, m_tx_download_mutex, !m_inv_to_send_mutex);
+
+    /** Validate a package received in pkg and handle the results. Unlike packages found
+     *  through the orphanage, only accepted transactions update per-transaction state; a
+     *  package whose child is not accepted is remembered by package id only. */
+    /** Validate the transactions of a chain received via txchaintxns as a package and handle the result
+     *  for each accepted transaction as for a relayed package. On a non-missing-input rejection the
+     *  chain id is cached (see m_rejected_txchains) so the chain is not re-requested until a new block. */
+    void ProcessRelayedTxChain(CNode& pfrom, const std::vector<CTransactionRef>& chain, const TxChainId& txchain_id)
+        EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex, !m_rejected_txchains_mutex, g_msgproc_mutex, cs_main, m_tx_download_mutex, !m_inv_to_send_mutex);
 
     /**
      * Reconsider orphan transactions after a parent has been accepted to the mempool.
@@ -868,6 +885,13 @@ private:
     Mutex m_tx_download_mutex ACQUIRED_BEFORE(m_mempool.cs);
     node::TxDownloadManager m_txdownloadman GUARDED_BY(m_tx_download_mutex);
 
+    /** Chain ids whose txchaintxns were rejected for a non-missing-input reason, so we don't re-request
+     *  the same chain until a new block may make it valid. A leaf mutex, acquired briefly and never
+     *  while holding it. Cleared on every tip change (see ActiveTipChange). */
+    Mutex m_rejected_txchains_mutex;
+    /** Bounded (rolling) so a peer cannot grow our memory arbitrarily between blocks. */
+    CRollingBloomFilter m_rejected_txchains GUARDED_BY(m_rejected_txchains_mutex){50000, 0.000001};
+
     std::unique_ptr<TxReconciliationTracker> m_txreconciliation;
 
     /** The height of the best chain */
@@ -884,6 +908,10 @@ private:
     const Options m_opts;
 
     bool RejectIncomingTxs(const CNode& peer) const;
+
+    /** Whether we offer package relay to this peer: on every connection that may carry transactions
+     *  in either direction. */
+    bool OfferPackageRelay(const CNode& peer) const;
 
     /** Whether we've completed initial sync yet, for determining when to turn
       * on extra block-relay-only peers. */
@@ -1047,6 +1075,13 @@ private:
         EXCLUSIVE_LOCKS_REQUIRED(!m_most_recent_block_mutex, !tx_relay.m_tx_inventory_mutex);
 
     void ProcessGetData(CNode& pfrom, Peer& peer, const std::atomic<bool>& interruptMsgProc)
+        EXCLUSIVE_LOCKS_REQUIRED(!m_most_recent_block_mutex, peer.m_getdata_requests_mutex, NetEventsInterface::g_msgproc_mutex)
+        LOCKS_EXCLUDED(::cs_main);
+
+    /** Serve queued gettxchain requests until the send buffer is full. A chain all of whose requested
+     *  wtxids are in the mempool is answered with txchaintxns in order; otherwise the request is
+     *  answered with txchainnotfound. */
+    void ProcessGetTxChain(CNode& pfrom, Peer& peer, const std::atomic<bool>& interruptMsgProc)
         EXCLUSIVE_LOCKS_REQUIRED(!m_most_recent_block_mutex, peer.m_getdata_requests_mutex, NetEventsInterface::g_msgproc_mutex)
         LOCKS_EXCLUDED(::cs_main);
 
@@ -2139,7 +2174,7 @@ PeerManagerImpl::PeerManagerImpl(CConnman& connman, AddrMan& addrman,
       m_banman(banman),
       m_chainman(chainman),
       m_mempool(pool),
-      m_txdownloadman{node::TxDownloadOptions{pool, opts.deterministic_rng}},
+      m_txdownloadman{node::TxDownloadOptions{pool, opts.deterministic_rng, opts.keep_orphans}},
       m_warnings{warnings},
       m_opts{opts},
       m_inbound_inv_bucket(/*rate=*/m_opts.tx_send_rate, /*mult=*/1.0),
@@ -2183,6 +2218,7 @@ void PeerManagerImpl::ActiveTipChange(const CBlockIndex& new_tip, bool is_ibd)
         // to a timelock. Reset the rejection filters to give those transactions another chance if we
         // see them again.
         m_txdownloadman.ActiveTipChange();
+        WITH_LOCK(m_rejected_txchains_mutex, m_rejected_txchains.reset());
     }
 }
 
@@ -2827,6 +2863,56 @@ void PeerManagerImpl::ProcessGetData(CNode& pfrom, Peer& peer, const std::atomic
         // transactions that we relay; if a peer is missing a parent, they may
         // assume we have them and request the parents from us.
         MakeAndPushMessage(pfrom, NetMsgType::NOTFOUND, vNotFound);
+    }
+}
+
+void PeerManagerImpl::ProcessGetTxChain(CNode& pfrom, Peer& peer, const std::atomic<bool>& interruptMsgProc)
+{
+    AssertLockNotHeld(cs_main);
+
+    auto tx_relay = peer.GetTxRelay();
+    if (!tx_relay) {
+        peer.m_gettxchain_requests.clear();
+        return;
+    }
+
+    std::vector<TxChainInv> not_found;
+    auto it{peer.m_gettxchain_requests.begin()};
+    while (it != peer.m_gettxchain_requests.end()) {
+        if (interruptMsgProc) return;
+        // The send buffer provides backpressure. If there's no space in the buffer, pause
+        // processing until the next call.
+        if (pfrom.fPauseSend) break;
+
+        const TxChainInv& chain{*it++};
+        std::vector<CTransactionRef> txs;
+        txs.reserve(chain.wtxids.size());
+        for (const Wtxid& wtxid : chain.wtxids) {
+            if (auto tx{FindTxForGetData(*tx_relay, GenTxid{wtxid})}) txs.push_back(std::move(tx));
+            else break;
+        }
+        int64_t total_vsize{0};
+        for (const auto& tx : txs) total_vsize += GetVirtualTransactionSize(*tx);
+        if (txs.size() == chain.wtxids.size() && total_vsize <= MAX_TXCHAIN_VSIZE) {
+            MakeAndPushMessage(pfrom, NetMsgType::TXCHAINTXNS, TX_WITH_WITNESS(txs));
+            for (const auto& tx : txs) {
+                m_mempool.RemoveUnbroadcastTx(tx->GetHash());
+                AddKnownTx(peer, tx->GetWitnessHash().ToUint256());
+            }
+            continue;
+        }
+        not_found.push_back(chain);
+
+        // We may have announced this chain instead of its transactions. If we did, announce those
+        // still in our mempool on their own, so a chain we cannot serve does not keep them from the
+        // peer (and they are never re-chained, see TxChainFallback).
+        LOCK(tx_relay->m_tx_inventory_mutex);
+        tx_relay->m_txchain_fallback.Add(chain, m_mempool, tx_relay->m_tx_inventory_known_filter, tx_relay->m_last_inv_sequence);
+    }
+    peer.m_gettxchain_requests.erase(peer.m_gettxchain_requests.begin(), it);
+    for (size_t i{0}; i < not_found.size(); i += MAX_GETTXCHAIN_SZ) {
+        const auto end{not_found.begin() + std::min<size_t>(i + MAX_GETTXCHAIN_SZ, not_found.size())};
+        MakeAndPushMessage(pfrom, NetMsgType::TXCHAINNOTFOUND, std::vector<TxChainInv>(not_found.begin() + i, end));
     }
 }
 
@@ -3499,6 +3585,43 @@ void PeerManagerImpl::ProcessPackageResult(const node::PackageToValidate& packag
 
 // NOTE: the orphan processing used to be uninterruptible and quadratic, which could allow a peer to stall the node for
 // hours with specially crafted transactions. See https://bitcoincore.org/en/2024/07/03/disclose-orphan-dos.
+void PeerManagerImpl::ProcessRelayedTxChain(CNode& pfrom, const std::vector<CTransactionRef>& chain, const TxChainId& txchain_id)
+{
+    AssertLockNotHeld(m_peer_mutex);
+    AssertLockNotHeld(m_rejected_txchains_mutex);
+    AssertLockHeld(g_msgproc_mutex);
+    AssertLockHeld(cs_main);
+    AssertLockHeld(m_tx_download_mutex);
+
+    const Package package{chain.begin(), chain.end()};
+    const auto package_result{ProcessNewPackage(m_chainman.ActiveChainstate(), m_mempool, package, /*test_accept=*/false, /*client_maxfeerate=*/std::nullopt)};
+    LogDebug(BCLog::TXPACKAGES, "relayed chain evaluation of %u transactions from peer=%d: %s\n",
+             chain.size(), pfrom.GetId(),
+             package_result.m_state.IsValid() ? "chain accepted" : package_result.m_state.ToString());
+
+    // Iterate backwards to erase in-package descendants from the orphanage before they become
+    // relevant in AddChildrenToWorkSet.
+    for (auto it{package.rbegin()}; it != package.rend(); ++it) {
+        const auto it_result{package_result.m_tx_results.find((*it)->GetWitnessHash())};
+        if (it_result != package_result.m_tx_results.end() && it_result->second.m_result_type == MempoolAcceptResult::ResultType::VALID) {
+            ProcessValidTx(pfrom.GetId(), *it, it_result->second.m_replaced_transactions);
+            pfrom.m_last_tx_time = GetTime<std::chrono::seconds>();
+        } else if (RecursiveDynamicUsage(**it) < 100000) {
+            AddToCompactExtraTransactions(*it);
+        }
+    }
+
+    // Remember a chain rejected for a policy reason (not a transient missing input, which could clear
+    // if the prefix is re-requested) so we don't fetch it again until a new block resets the cache.
+    const bool missing_inputs{package_result.m_state.GetResult() == PackageValidationResult::PCKG_TX &&
+        std::any_of(package_result.m_tx_results.begin(), package_result.m_tx_results.end(),
+                    [](const auto& kv) { return kv.second.m_result_type == MempoolAcceptResult::ResultType::INVALID &&
+                                                kv.second.m_state.GetResult() == TxValidationResult::TX_MISSING_INPUTS; })};
+    if (!package_result.m_state.IsValid() && !missing_inputs) {
+        WITH_LOCK(m_rejected_txchains_mutex, m_rejected_txchains.insert(txchain_id.ToUint256()));
+    }
+}
+
 bool PeerManagerImpl::ProcessOrphanTx(Peer& peer)
 {
     AssertLockHeld(g_msgproc_mutex);
@@ -4012,7 +4135,9 @@ void PeerManagerImpl::ProcessMessage(Peer& peer, CNode& pfrom, const std::string
 
         if (greatest_common_version >= FEATURE_VERSION) {
             // announce supported features
-            // MakeAndPushFeature(pfrom, NetMsgFeature::FOO, uint32_t{1});
+            if (OfferPackageRelay(pfrom)) {
+                MakeAndPushFeature(pfrom, NetMsgFeature::PKGRELAY_TXCHAIN);
+            }
         }
 
         // If we have too many tx-relaying inbound peers, attempt to evict an existing one.
@@ -4151,6 +4276,11 @@ void PeerManagerImpl::ProcessMessage(Peer& peer, CNode& pfrom, const std::string
             MakeAndPushMessage(pfrom, NetMsgType::SENDCMPCT, /*high_bandwidth=*/false, /*version=*/CMPCTBLOCKS_VERSION);
         }
 
+        if (peer.m_txchainrelay && !peer.m_wtxid_relay) {
+            // Chain relay announces and requests transactions by wtxid only.
+            peer.m_txchainrelay = false;
+        }
+
         if (m_txreconciliation) {
             if (!peer.m_wtxid_relay || !m_txreconciliation->IsPeerRegistered(pfrom.GetId())) {
                 // We could have optimistically pre-registered/registered the peer. In that case,
@@ -4267,10 +4397,10 @@ void PeerManagerImpl::ProcessMessage(Peer& peer, CNode& pfrom, const std::string
             return;
         }
 
-        // if (feature_id == NetMsgFeature::FOO) {
-        //     ...
-        //     return;
-        // }
+        if (feature_id == NetMsgFeature::PKGRELAY_TXCHAIN) {
+            if (OfferPackageRelay(pfrom)) peer.m_txchainrelay = true;
+            return;
+        }
 
         // ignore unknown feature_id
         LogDebug(BCLog::NET, "unknown feature advertised: %s", SanitizeString(feature_id));
@@ -4772,6 +4902,11 @@ void PeerManagerImpl::ProcessMessage(Peer& peer, CNode& pfrom, const std::string
                          package_result.m_state.IsValid() ? "package accepted" : "package rejected");
                 ProcessPackageResult(package_to_validate.value(), package_result);
             }
+            if (peer.m_txchainrelay) {
+                // This tx may answer a child-alone chain request even when we won't re-validate it (it is
+                // already in our mempool or recently confirmed); resolve the request so it does not stall.
+                m_txdownloadman.ReceivedTxChainChild(pfrom.GetId(), ptx, /*missing_inputs=*/false);
+            }
             return;
         }
 
@@ -4792,6 +4927,12 @@ void PeerManagerImpl::ProcessMessage(Peer& peer, CNode& pfrom, const std::string
                          package_result.m_state.IsValid() ? "package accepted" : "package rejected");
                 ProcessPackageResult(package_to_validate.value(), package_result);
             }
+        }
+
+        if (peer.m_txchainrelay) {
+            // If this transaction answers a child-alone chain request, resolve it: escalate to a full
+            // gettxchain when the child is missing inputs (an ancestor left our mempool), else done.
+            m_txdownloadman.ReceivedTxChainChild(pfrom.GetId(), ptx, state.GetResult() == TxValidationResult::TX_MISSING_INPUTS);
         }
 
         return;
@@ -5361,7 +5502,7 @@ void PeerManagerImpl::ProcessMessage(Peer& peer, CNode& pfrom, const std::string
         std::vector<CInv> vInv;
         vRecv >> vInv;
         std::vector<GenTxid> tx_invs;
-        if (vInv.size() <= node::MAX_PEER_TX_ANNOUNCEMENTS + MAX_BLOCKS_IN_TRANSIT_PER_PEER) {
+        if (vInv.size() <= node::MAX_PEER_TX_ANNOUNCEMENTS + node::MAX_PEER_PKG_ANNOUNCEMENTS + MAX_BLOCKS_IN_TRANSIT_PER_PEER) {
             for (CInv &inv : vInv) {
                 if (inv.IsGenTxMsg()) {
                     tx_invs.emplace_back(ToGenTxid(inv));
@@ -5370,6 +5511,115 @@ void PeerManagerImpl::ProcessMessage(Peer& peer, CNode& pfrom, const std::string
         }
         LOCK(m_tx_download_mutex);
         m_txdownloadman.ReceivedNotFound(pfrom.GetId(), tx_invs);
+        if (peer.m_txchainrelay) {
+            // A NOTFOUND may answer a child-alone chain request (fetched by getdata); escalate it to a
+            // full gettxchain so it does not stall until the request times out.
+            for (const CInv& inv : vInv) {
+                if (inv.IsMsgWtx()) m_txdownloadman.ReceivedTxChainChildNotFound(pfrom.GetId(), Wtxid::FromUint256(inv.hash));
+            }
+        }
+        return;
+    }
+
+    if (msg_type == NetMsgType::TXCHAININV) {
+        std::vector<TxChainInv> chains;
+        vRecv >> chains;
+        if (chains.size() > MAX_TXCHAININV_SZ) {
+            Misbehaving(peer, strprintf("txchaininv message size = %u", chains.size()));
+            return;
+        }
+        if (RejectIncomingTxs(pfrom)) {
+            LogDebug(BCLog::NET, "txchaininv sent in violation of protocol, %s", pfrom.DisconnectMsg());
+            pfrom.fDisconnect = true;
+            return;
+        }
+        if (!peer.m_txchainrelay) {
+            LogDebug(BCLog::NET, "txchaininv from peer=%d without chain relay, ignoring\n", pfrom.GetId());
+            return;
+        }
+
+        LOCK(m_tx_download_mutex);
+        const auto current_time{GetTime<std::chrono::microseconds>()};
+        for (const TxChainInv& chain : chains) {
+            if (chain.wtxids.size() < MIN_TXCHAIN_LEN || chain.wtxids.size() > MAX_TXCHAIN_LEN) {
+                Misbehaving(peer, strprintf("txchaininv entry of length %u", chain.wtxids.size()));
+                return;
+            }
+            // The peer has all members; don't announce them back.
+            for (const Wtxid& wtxid : chain.wtxids) AddKnownTx(peer, wtxid.ToUint256());
+            // A chain rejected for a policy reason is not requested again until the next block.
+            if (WITH_LOCK(m_rejected_txchains_mutex, return m_rejected_txchains.contains(chain.GetId().ToUint256()))) continue;
+            if (!m_chainman.IsInitialBlockDownload()) {
+                const bool already_have{m_txdownloadman.AddTxChainAnnouncement(pfrom.GetId(), chain, current_time)};
+                LogDebug(BCLog::NET, "got txchaininv of %u txs, %s peer=%d\n",
+                         chain.wtxids.size(), already_have ? "have" : "new", pfrom.GetId());
+            }
+        }
+        return;
+    }
+
+    if (msg_type == NetMsgType::GETTXCHAIN) {
+        std::vector<TxChainInv> chains;
+        vRecv >> chains;
+        if (chains.size() > MAX_GETTXCHAIN_SZ) {
+            Misbehaving(peer, strprintf("gettxchain message size = %u", chains.size()));
+            return;
+        }
+        if (!peer.m_txchainrelay || !peer.GetTxRelay()) return;
+        for (const TxChainInv& chain : chains) {
+            if (chain.wtxids.size() < MIN_TXCHAIN_LEN || chain.wtxids.size() > MAX_TXCHAIN_LEN) {
+                Misbehaving(peer, strprintf("gettxchain entry of length %u", chain.wtxids.size()));
+                return;
+            }
+        }
+        LOCK(peer.m_getdata_requests_mutex);
+        peer.m_gettxchain_requests.insert(peer.m_gettxchain_requests.end(), chains.begin(), chains.end());
+        ProcessGetTxChain(pfrom, peer, interruptMsgProc);
+        return;
+    }
+
+    if (msg_type == NetMsgType::TXCHAINTXNS) {
+        if (RejectIncomingTxs(pfrom)) {
+            LogDebug(BCLog::NET, "txchaintxns sent in violation of protocol, %s", pfrom.DisconnectMsg());
+            pfrom.fDisconnect = true;
+            return;
+        }
+        if (!peer.m_txchainrelay) return;
+        if (m_chainman.IsInitialBlockDownload()) return;
+
+        std::vector<CTransactionRef> txs;
+        vRecv >> TX_WITH_WITNESS(txs);
+        if (txs.size() < MIN_TXCHAIN_LEN || txs.size() > MAX_TXCHAIN_LEN) {
+            Misbehaving(peer, strprintf("txchaintxns of length %u", txs.size()));
+            return;
+        }
+        int64_t txchain_vsize{0};
+        for (const auto& tx : txs) txchain_vsize += GetVirtualTransactionSize(*tx);
+        if (txchain_vsize > MAX_TXCHAIN_VSIZE) {
+            Misbehaving(peer, strprintf("txchaintxns of %d vbytes", txchain_vsize));
+            return;
+        }
+        TxChainInv received;
+        received.wtxids.reserve(txs.size());
+        for (const auto& tx : txs) received.wtxids.push_back(tx->GetWitnessHash());
+        for (const auto& tx : txs) AddKnownTx(peer, tx->GetWitnessHash().ToUint256());
+
+        LOCK2(cs_main, m_tx_download_mutex);
+        // Only process a txchaintxns that matches a gettxchain we sent this peer.
+        if (!m_txdownloadman.ReceivedTxChainTxns(pfrom.GetId(), received)) {
+            LogDebug(BCLog::NET, "unsolicited or stale txchaintxns from peer=%d, ignoring\n", pfrom.GetId());
+            return;
+        }
+        ProcessRelayedTxChain(pfrom, txs, received.GetId());
+        return;
+    }
+
+    if (msg_type == NetMsgType::TXCHAINNOTFOUND) {
+        std::vector<TxChainInv> chains;
+        vRecv >> chains;
+        if (chains.size() > MAX_GETTXCHAIN_SZ || !peer.m_txchainrelay) return;
+        LOCK(m_tx_download_mutex);
+        m_txdownloadman.ReceivedTxChainNotFound(pfrom.GetId(), chains);
         return;
     }
 
@@ -5451,6 +5701,9 @@ bool PeerManagerImpl::ProcessMessages(CNode& node, std::atomic<bool>& interruptM
         if (!peer.m_getdata_requests.empty()) {
             ProcessGetData(node, peer, interruptMsgProc);
         }
+        if (!peer.m_gettxchain_requests.empty()) {
+            ProcessGetTxChain(node, peer, interruptMsgProc);
+        }
     }
 
     const bool processed_orphan = ProcessOrphanTx(peer);
@@ -5461,10 +5714,10 @@ bool PeerManagerImpl::ProcessMessages(CNode& node, std::atomic<bool>& interruptM
     if (processed_orphan) return true;
 
     // this maintains the order of responses
-    // and prevents m_getdata_requests to grow unbounded
+    // and prevents m_getdata_requests / m_gettxchain_requests from growing unbounded
     {
         LOCK(peer.m_getdata_requests_mutex);
-        if (!peer.m_getdata_requests.empty()) return true;
+        if (!peer.m_getdata_requests.empty() || !peer.m_gettxchain_requests.empty()) return true;
     }
 
     // Don't bother if send buffer is too full to respond anyway
@@ -5497,7 +5750,7 @@ bool PeerManagerImpl::ProcessMessages(CNode& node, std::atomic<bool>& interruptM
         if (interruptMsgProc) return false;
         {
             LOCK(peer.m_getdata_requests_mutex);
-            if (!peer.m_getdata_requests.empty()) fMoreWork = true;
+            if (!peer.m_getdata_requests.empty() || !peer.m_gettxchain_requests.empty()) fMoreWork = true;
         }
         // Does this peer have an orphan ready to reconsider?
         // (Note: we may have provided a parent for an orphan provided
@@ -5885,6 +6138,14 @@ void PeerManagerImpl::MaybeSendFeefilter(CNode& pto, Peer& peer, std::chrono::mi
                 (currentFilter < 3 * peer.m_fee_filter_sent / 4 || currentFilter > 4 * peer.m_fee_filter_sent / 3)) {
         peer.m_next_send_feefilter = current_time + m_rng.randrange<std::chrono::microseconds>(MAX_FEEFILTER_CHANGE_DELAY);
     }
+}
+
+bool PeerManagerImpl::OfferPackageRelay(const CNode& peer) const
+{
+    // Also where we don't accept transactions from the peer, as in -blocksonly mode: we may still
+    // announce our own. Not on private broadcast connections, which carry only the transaction we
+    // broadcast.
+    return m_opts.pkgrelay && !peer.IsBlockOnlyConn() && !peer.IsFeelerConn() && !peer.IsPrivateBroadcastConn();
 }
 
 bool PeerManagerImpl::RejectIncomingTxs(const CNode& peer) const
@@ -6346,7 +6607,10 @@ bool PeerManagerImpl::SendMessages(CNode& node)
                 // Time to send but the peer has requested we not relay transactions.
                 if (fSendTrickle) {
                     LOCK(tx_relay->m_bloom_filter_mutex);
-                    if (!tx_relay->m_relay_txs) tx_relay->m_tx_inventory_to_send.clear();
+                    if (!tx_relay->m_relay_txs) {
+                        tx_relay->m_tx_inventory_to_send.clear();
+                        tx_relay->m_txchain_fallback.Take();
+                    }
                 }
 
                 // Respond to BIP35 mempool requests
@@ -6392,33 +6656,41 @@ bool PeerManagerImpl::SendMessages(CNode& node)
                     // Topologically and fee-rate sort the inventory we send for privacy and priority reasons.
                     // (sorted from higher priority to lowest, skipping low fee)
                     const CFeeRate filterrate{tx_relay->m_fee_filter_received.load()};
+                    const bool txchainrelay{peer.m_txchainrelay && WITH_LOCK(tx_relay->m_bloom_filter_mutex, return !tx_relay->m_bloom_filter)};
 
                     auto inv_tx = [&]() EXCLUSIVE_LOCKS_REQUIRED(tx_relay->m_tx_inventory_mutex) {
                         auto& invs = tx_relay->m_tx_inventory_to_send;
-                        std::vector<CTransactionRef> res;
-
-                        if (invs.size() == 0) return res;
+                        if (invs.empty() && tx_relay->m_txchain_fallback.empty()) return node::InventoryToSend{};
 
                         // if previous allocations were excessive, shrink to the current size
                         if (invs.capacity() > 2 * invs.size()) invs.shrink_to_fit();
 
                         LOCK(m_mempool.cs);
                         auto txiters = m_mempool.ExtractBestByMiningScoreWithTopology(invs, invs.size());
-                        res.reserve(txiters.size());
-                        for (auto txiter : txiters) {
-                            if (txiter->GetFee() < filterrate.GetFee(txiter->GetTxSize())) {
-                                continue; // higher feerate CPFP txs may follow, so just skip, don't stop
-                            }
-                            res.push_back(txiter->GetSharedTx());
-                        }
+                        auto res{node::SelectInventory(m_mempool, txiters, tx_relay->m_txchain_fallback.Take(), filterrate, txchainrelay, tx_relay->m_tx_inventory_known_filter)};
                         // Ensure we'll respond to GETDATA requests for anything we're about to announce
                         tx_relay->m_last_inv_sequence = m_mempool.GetSequence();
                         return res;
                     }();
 
+                    // Chains go first (they are the most general announcement), then packages, then
+                    // transactions on their own. Only the chain id is marked known (see
+                    // node::AnnouncedTxChainKey): a member we fail to serve may still be announced on its
+                    // own (see the txchainnotfound fallback).
+                    std::vector<TxChainInv> vTxChainInv;
+                    for (TxChainInv& chain : inv_tx.chains) {
+                        tx_relay->m_tx_inventory_known_filter.insert(node::AnnouncedTxChainKey(chain));
+                        vTxChainInv.push_back(std::move(chain));
+                        if (vTxChainInv.size() == MAX_TXCHAININV_SZ) {
+                            MakeAndPushMessage(node, NetMsgType::TXCHAININV, vTxChainInv);
+                            vTxChainInv.clear();
+                        }
+                    }
+                    if (!vTxChainInv.empty()) MakeAndPushMessage(node, NetMsgType::TXCHAININV, vTxChainInv);
+
                     LOCK(tx_relay->m_bloom_filter_mutex);
-                    vInv.reserve(std::min<size_t>(MAX_INV_SZ, vInv.size() + inv_tx.size()));
-                    for (auto& tx : inv_tx) {
+                    vInv.reserve(std::min<size_t>(MAX_INV_SZ, vInv.size() + inv_tx.txs.size()));
+                    for (auto& tx : inv_tx.txs) {
                         // `TxRelay::m_tx_inventory_known_filter` contains either txids or wtxids
                         // depending on whether our peer supports wtxid-relay. Therefore, first
                         // construct the inv and then use its hash for the filter check.
@@ -6571,6 +6843,27 @@ bool PeerManagerImpl::SendMessages(CNode& node)
                     State(staller)->m_stalling_since = current_time;
                     LogDebug(BCLog::NET, "Stall started peer=%d\n", staller);
                 }
+            }
+        }
+
+        //
+        //
+        // Message: gettxchain
+        //
+        if (peer.m_txchainrelay) {
+            LOCK(m_tx_download_mutex);
+            std::vector<Wtxid> child_getdata;
+            const auto chain_requests{m_txdownloadman.GetTxChainRequestsToSend(node.GetId(), current_time, child_getdata)};
+            for (size_t i{0}; i < chain_requests.size(); i += MAX_GETTXCHAIN_SZ) {
+                const auto end{chain_requests.begin() + std::min<size_t>(i + MAX_GETTXCHAIN_SZ, chain_requests.size())};
+                MakeAndPushMessage(node, NetMsgType::GETTXCHAIN, std::vector<TxChainInv>(chain_requests.begin() + i, end));
+            }
+            // Chains whose last unconfirmed ancestor we already hold: fetch the child alone with getdata.
+            if (!child_getdata.empty()) {
+                std::vector<CInv> getdata;
+                getdata.reserve(child_getdata.size());
+                for (const Wtxid& wtxid : child_getdata) getdata.emplace_back(MSG_WTX, wtxid.ToUint256());
+                MakeAndPushMessage(node, NetMsgType::GETDATA, getdata);
             }
         }
 
