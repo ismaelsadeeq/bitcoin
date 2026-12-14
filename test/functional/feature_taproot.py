@@ -672,7 +672,7 @@ SIG_ADD_ZERO = {"failure": {"sign": zero_appender(default_sign)}}
 DUST_LIMIT = 600
 MIN_FEE = 50000
 
-TX_STANDARD_VERSIONS = [1, 2, TX_MAX_STANDARD_VERSION]
+TX_STANDARD_VERSIONS = [1, 2, 3]  # pinned: v4 is standard but not valid for arbitrary taproot txs
 
 # === Actual test cases ===
 

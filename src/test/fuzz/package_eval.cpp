@@ -12,6 +12,7 @@
 #include <policy/policy.h>
 #include <policy/settings.h>
 #include <policy/truc_policy.h>
+#include <policy/v4_policy.h>
 #include <primitives/transaction.h>
 #include <script/script.h>
 #include <sync.h>
@@ -273,7 +274,9 @@ FUZZ_TARGET(ephemeral_package_eval, .init = initialize_ephemeral_package_eval)
             // Create transaction to add to the mempool
             txs.emplace_back([&] {
                 CMutableTransaction tx_mut;
-                tx_mut.version = CTransaction::CURRENT_VERSION;
+                // Exercise v4 bounded-tree policy alongside the ephemeral/P2A machinery this harness
+                // already drives, since v4 terminal leaves carry an ephemeral P2A output.
+                tx_mut.version = fuzzed_data_provider.ConsumeBool() ? V4_VERSION : CTransaction::CURRENT_VERSION;
                 tx_mut.nLockTime = 0;
                 // Last transaction in a package needs to be a child of parents to get further in validation
                 // so the last transaction to be generated(in a >1 package) must spend all package-made outputs
@@ -379,6 +382,7 @@ FUZZ_TARGET(ephemeral_package_eval, .init = initialize_ephemeral_package_eval)
         node.validation_signals->SyncWithValidationInterfaceQueue();
 
         CheckMempoolEphemeralInvariants(tx_pool);
+        CheckMempoolV4Invariants(tx_pool);
     }
 
     node.validation_signals->UnregisterSharedValidationInterface(outpoints_updater);
@@ -429,7 +433,11 @@ FUZZ_TARGET(tx_package_eval, .init = initialize_tx_package_eval)
             // Create transaction to add to the mempool
             txs.emplace_back([&] {
                 CMutableTransaction tx_mut;
-                tx_mut.version = fuzzed_data_provider.ConsumeBool() ? TRUC_VERSION : CTransaction::CURRENT_VERSION;
+                switch (fuzzed_data_provider.ConsumeIntegralInRange<int>(0, 2)) {
+                case 0: tx_mut.version = CTransaction::CURRENT_VERSION; break;
+                case 1: tx_mut.version = TRUC_VERSION; break;
+                default: tx_mut.version = V4_VERSION; break;
+                }
                 tx_mut.nLockTime = fuzzed_data_provider.ConsumeBool() ? 0 : fuzzed_data_provider.ConsumeIntegral<uint32_t>();
                 // Last transaction in a package needs to be a child of parents to get further in validation
                 // so the last transaction to be generated(in a >1 package) must spend all package-made outputs
@@ -574,6 +582,7 @@ FUZZ_TARGET(tx_package_eval, .init = initialize_tx_package_eval)
         }
 
         CheckMempoolTRUCInvariants(tx_pool);
+        CheckMempoolV4Invariants(tx_pool);
 
         // Dust checks only make sense when dust is enforced
         if (tx_pool.m_opts.require_standard) {

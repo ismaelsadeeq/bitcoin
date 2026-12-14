@@ -36,6 +36,7 @@
 #include <policy/rbf.h>
 #include <policy/settings.h>
 #include <policy/truc_policy.h>
+#include <policy/v4_policy.h>
 #include <pow.h>
 #include <primitives/block.h>
 #include <primitives/transaction.h>
@@ -963,6 +964,31 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
                 return state.Invalid(TxValidationResult::TX_MEMPOOL_POLICY, "TRUC-violation", err->first);
             }
         }
+
+        // Perform the v4 bounded-tree checks, using the in-mempool parents.
+        std::vector<CTxMemPool::txiter> v4_cap_evictions;
+        if (const auto err{SingleV4Checks(m_pool, ws.m_ptx, ws.m_parents, ws.m_conflicts, ws.m_vsize, ws.m_base_fees, m_pool.m_opts.dust_relay_feerate, v4_cap_evictions)}) {
+            if (args.m_allow_sibling_eviction && err->second != nullptr) {
+                Assume(args.m_allow_replacement);
+                // Potential sibling eviction of a leaf's existing terminal child; fold it into the
+                // conflict set so replacement rules cover it (mirrors the TRUC handling above).
+                ws.m_conflicts.insert(err->second->GetHash());
+                ws.m_iters_conflicting.insert(m_pool.GetIter(err->second->GetHash()).value());
+                ws.m_sibling_eviction = true;
+            } else if (args.m_allow_replacement && !v4_cap_evictions.empty()) {
+                // Rule 8 Path 2 cluster-cap eviction: fold the non-ancestor cluster members into the
+                // conflict set so ReplacementChecks and the feerate-diagram comparison validate that
+                // evicting them for this branch strictly improves the mempool. If it does not, the
+                // replacement machinery rejects the transaction.
+                for (const auto& it : v4_cap_evictions) {
+                    ws.m_conflicts.insert(it->GetTx().GetHash());
+                    ws.m_iters_conflicting.insert(it);
+                }
+                ws.m_sibling_eviction = true;
+            } else {
+                return state.Invalid(TxValidationResult::TX_MEMPOOL_POLICY, "v4-violation", err->first);
+            }
+        }
     }
 
     // We want to detect conflicts in any tx in a package to trigger package RBF logic
@@ -1466,11 +1492,61 @@ PackageMempoolAcceptResult MemPoolAccept::AcceptMultipleTransactionsInternal(con
     }
 
     // At this point we have all in-mempool parents, and we know every transaction's vsize.
+    // The v4 checks need each package transaction's base fee to classify in-package parents by role,
+    // and its vsize plus any single in-mempool parent to bound combined ancestor-chain weight.
+    std::map<Txid, CAmount> package_base_fees;
+    std::map<Txid, int64_t> package_vsizes;
+    std::map<Txid, CTxMemPoolEntry::CTxMemPoolEntryRef> package_mempool_parent;
+    for (const Workspace& ws : workspaces) {
+        package_base_fees.emplace(ws.m_ptx->GetHash(), ws.m_base_fees);
+        package_vsizes.emplace(ws.m_ptx->GetHash(), ws.m_vsize);
+        if (!ws.m_parents.empty()) package_mempool_parent.emplace(ws.m_ptx->GetHash(), ws.m_parents.front());
+    }
     // Run the TRUC checks on the package.
     for (Workspace& ws : workspaces) {
         if (auto err{PackageTRUCChecks(m_pool, ws.m_ptx, ws.m_vsize, txns, ws.m_parents)}) {
             package_state.Invalid(PackageValidationResult::PCKG_POLICY, "TRUC-violation", err.value());
             return PackageMempoolAcceptResult(package_state, {});
+        }
+        if (auto err{PackageV4Checks(m_pool, ws.m_ptx, ws.m_vsize, ws.m_base_fees, txns, ws.m_parents, package_base_fees, m_pool.m_opts.dust_relay_feerate)}) {
+            package_state.Invalid(PackageValidationResult::PCKG_POLICY, "v4-violation", err.value());
+            return PackageMempoolAcceptResult(package_state, {});
+        }
+    }
+
+    // Bound each v4 internal node / leaf's combined in-package + in-mempool ancestor-chain weight.
+    if (auto err{PackageV4BranchAncestorCheck(m_pool, txns, package_base_fees, package_vsizes, package_mempool_parent, m_pool.m_opts.dust_relay_feerate)}) {
+        package_state.Invalid(PackageValidationResult::PCKG_POLICY, "v4-violation", err.value());
+        return PackageMempoolAcceptResult(package_state, {});
+    }
+
+    // Enforce the v4 cluster-vsize cap across the whole package (the native cluster limit already
+    // covers MAX_V4_CLUSTER_COUNT). Package-context Rule 8 eviction is a planned follow-up; here an
+    // over-cap v4 package is conservatively rejected (any in-mempool cluster it attaches to, plus all
+    // v4 package transactions, must fit).
+    {
+        int64_t pkg_v4_vsize{0};
+        const CTxMemPoolEntry* v4_mempool_anchor{nullptr};
+        for (const Workspace& ws : workspaces) {
+            if (ws.m_ptx->version != V4_VERSION) continue;
+            pkg_v4_vsize += ws.m_vsize;
+            if (v4_mempool_anchor == nullptr && !ws.m_parents.empty()) {
+                v4_mempool_anchor = &ws.m_parents.front().get();
+            }
+        }
+        if (pkg_v4_vsize > 0) {
+            int64_t cluster_vsize{pkg_v4_vsize};
+            if (v4_mempool_anchor != nullptr) {
+                for (const CTxMemPoolEntry* e : m_pool.GetCluster(v4_mempool_anchor->GetTx().GetHash())) {
+                    cluster_vsize += e->GetTxSize();
+                }
+            }
+            if (cluster_vsize > MAX_V4_CLUSTER_VSIZE) {
+                package_state.Invalid(PackageValidationResult::PCKG_POLICY, "v4-violation",
+                    strprintf("version=4 package would exceed cluster size limit: %u > %u virtual bytes",
+                              cluster_vsize, MAX_V4_CLUSTER_VSIZE));
+                return PackageMempoolAcceptResult(package_state, {});
+            }
         }
     }
 
@@ -1630,7 +1706,9 @@ PackageMempoolAcceptResult MemPoolAccept::AcceptPackage(const Package& package, 
 
     // There are two topologies we are able to handle through this function:
     // (1) A single transaction
-    // (2) A child-with-parents package.
+    // (2) An ancestor package: the last transaction is the child and every other transaction is one
+    //     of its unconfirmed ancestors. This includes a child-with-parents package and generalizes it
+    //     to linear chains and deeper trees converging on one child (transaction-chain exits).
     // Check that the package is well-formed. If it isn't, we won't try to validate any of the
     // transactions and thus won't return any MempoolAcceptResults, just a package-wide error.
 

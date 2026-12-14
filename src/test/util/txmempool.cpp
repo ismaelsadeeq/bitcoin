@@ -9,6 +9,7 @@
 #include <node/mempool_args.h>
 #include <policy/rbf.h>
 #include <policy/truc_policy.h>
+#include <policy/v4_policy.h>
 #include <txmempool.h>
 #include <test/util/transaction_utils.h>
 #include <util/check.h>
@@ -209,6 +210,50 @@ void CheckMempoolTRUCInvariants(const CTxMemPool& tx_pool)
                 Assert(parent.get().GetSharedTx()->version != TRUC_VERSION);
             }
         }
+    }
+}
+
+void CheckMempoolV4Invariants(const CTxMemPool& tx_pool)
+{
+    LOCK(tx_pool.cs);
+    for (const auto& tx_info : tx_pool.infoAll()) {
+        const auto& entry = *Assert(tx_pool.GetEntry(tx_info.tx->GetHash()));
+        const bool is_v4{tx_info.tx->version == V4_VERSION};
+
+        // Bidirectional isolation: a v4 tx has only v4 unconfirmed parents, and a non-v4 tx has none.
+        for (const auto& parent : tx_pool.GetParents(entry)) {
+            Assert((parent.get().GetSharedTx()->version == V4_VERSION) == is_v4);
+        }
+
+        if (!is_v4) continue;
+
+        // Per-transaction size cap.
+        Assert(entry.GetTxSize() <= MAX_V4_TX_VSIZE);
+
+        // The role partition is total: no accepted v4 tx is INVALID.
+        const V4Role role{ClassifyV4Role(*tx_info.tx, entry.GetFee(), tx_pool.m_opts.dust_relay_feerate)};
+        Assert(role != V4Role::INVALID);
+
+        // Descendant seals (GetDescendantCount includes the entry itself):
+        // a terminal child has zero unconfirmed descendants, and a terminal leaf has at most one.
+        if (role == V4Role::TERMINAL_CHILD) Assert(tx_pool.GetDescendantCount(entry) == 1);
+        if (role == V4Role::TERMINAL_LEAF) Assert(tx_pool.GetDescendantCount(entry) <= 2);
+
+        // Internal nodes and leaves keep their unconfirmed ancestor chain within the branch cap.
+        if (role != V4Role::TERMINAL_CHILD) {
+            const auto [anc_count, anc_size, anc_fees]{tx_pool.CalculateAncestorData(entry)};
+            Assert(anc_size <= MAX_V4_BRANCH_ANCESTOR_VSIZE);
+        }
+
+        // Any cluster containing a v4 tx stays within both the count cap (enforced natively) and the
+        // byte cap (single-tx growth is bounded by Rule 8 Path 2 eviction-or-reject, packages by the
+        // whole-package reject). Reorg re-insertion (Rule 9) can exceed these transiently, but this
+        // harness never disconnects blocks.
+        const auto cluster{tx_pool.GetCluster(tx_info.tx->GetHash())};
+        Assert(cluster.size() <= MAX_V4_CLUSTER_COUNT);
+        int64_t cluster_vsize{0};
+        for (const CTxMemPoolEntry* e : cluster) cluster_vsize += e->GetTxSize();
+        Assert(cluster_vsize <= MAX_V4_CLUSTER_VSIZE);
     }
 }
 

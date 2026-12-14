@@ -63,6 +63,18 @@ void CheckMempoolEphemeralInvariants(const CTxMemPool& tx_pool);
  *   */
 void CheckMempoolTRUCInvariants(const CTxMemPool& tx_pool);
 
+/** For every transaction in tx_pool, check the v4 bounded-tree invariants this policy increment
+ *  fully guarantees across both single and package acceptance:
+ * - bidirectional cluster isolation: a v4 tx has only v4 unconfirmed parents, and a non-v4 tx has none
+ * - every v4 tx classifies to a valid (fee, P2A, dust) role (the partition is total)
+ * - every v4 tx is within MAX_V4_TX_VSIZE
+ * - a terminal child has zero unconfirmed descendants; a terminal leaf has at most one
+ * - an internal node or leaf's ancestor chain is within MAX_V4_BRANCH_ANCESTOR_VSIZE
+ * - any cluster containing a v4 tx is within MAX_V4_CLUSTER_COUNT and MAX_V4_CLUSTER_VSIZE
+ * Reorg re-insertion (Rule 9) can break these transiently; callers that disconnect blocks must not
+ * assert them. */
+void CheckMempoolV4Invariants(const CTxMemPool& tx_pool);
+
 /** One-line wrapper for creating a mempool changeset with a single transaction
  *  and applying it if the policy limits are respected. */
 void TryAddToMempool(CTxMemPool& tx_pool, const CTxMemPoolEntry& entry);

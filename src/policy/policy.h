@@ -140,7 +140,8 @@ std::vector<uint32_t> GetDust(const CTransaction& tx, CFeeRate dust_relay_rate);
 // adapting relay policy by bumping TX_MAX_STANDARD_VERSION, and then later
 // allowing the new transaction version in the wallet/RPC.
 inline constexpr decltype(CTransaction::version) TX_MIN_STANDARD_VERSION{1};
-inline constexpr decltype(CTransaction::version) TX_MAX_STANDARD_VERSION{3};
+// nVersion=4 is the bounded-tree TRUC relay policy (see v4_policy.{h,cpp}).
+inline constexpr decltype(CTransaction::version) TX_MAX_STANDARD_VERSION{4};
 
 /**
 * Check for standard transaction types
