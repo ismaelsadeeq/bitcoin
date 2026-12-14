@@ -673,6 +673,14 @@ public:
         /** Check if any cluster limits are exceeded. Returns true if pass, false if fail. */
         bool CheckMemPoolPolicyLimits();
 
+        /** For every chunk of the staging (TOP) clusters that holds at least one newly added
+         *  transaction, return its {vsize, modified fee}. Lets the caller enforce a minimum feerate per
+         *  chunk, so a fee-paying ancestor cannot drag a sub-minimum descendant chunk into the mempool
+         *  (or vice versa). Chunk boundaries follow the graph's own (weight-based) individual feerates;
+         *  pre-existing chunks with no added transaction are not reported. Precondition:
+         *  CheckMemPoolPolicyLimits() has passed (the staging graph is not oversized). */
+        std::vector<std::pair<int64_t, CAmount>> GetNewTxChunkFeeAndVsize() const EXCLUSIVE_LOCKS_REQUIRED(m_pool->cs);
+
         CTxMemPool::setEntries CalculateMemPoolAncestors(TxHandle tx)
         {
             // Look up transaction in our cache first

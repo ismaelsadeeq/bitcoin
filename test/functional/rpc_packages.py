@@ -435,12 +435,12 @@ class RPCPackagesTest(BitcoinTestFramework):
             self.test_submit_child_with_parents(num_parents, False)
             self.test_submit_child_with_parents(num_parents, True)
 
-        self.log.info("Submitpackage only allows packages of 1 child with its parents")
-        # Chain of 3 transactions has too many generations
+        self.log.info("Submitpackage allows an ancestor package (one child with its unconfirmed ancestors)")
+        # A chain of 3 transactions is a valid linear ancestor package.
         legacy_pool = node.getrawmempool()
         chain_hex = [t["hex"] for t in self.wallet.create_self_transfer_chain(chain_length=3)]
-        assert_raises_rpc_error(-25, "package topology disallowed", node.submitpackage, chain_hex)
-        assert_equal(legacy_pool, node.getrawmempool())
+        assert_equal(node.submitpackage(chain_hex)["package_msg"], "success")
+        assert_equal(len(node.getrawmempool()), len(legacy_pool) + 3)
 
         assert_raises_rpc_error(-8, f"Array must contain between 1 and {MAX_PACKAGE_COUNT} transactions.", node.submitpackage, [])
         assert_raises_rpc_error(
@@ -557,21 +557,10 @@ class RPCPackagesTest(BitcoinTestFramework):
         grandchild_tx = self.wallet.create_self_transfer(utxo_to_spend=child_tx["new_utxo"])
         ggrandchild_tx = self.wallet.create_self_transfer(utxo_to_spend=grandchild_tx["new_utxo"])
 
-        # Submitting them all together doesn't work, as the topology is not child-with-parents
-        assert_raises_rpc_error(-25, "package topology disallowed", node.submitpackage, [parent_tx["hex"], child_tx["hex"], grandchild_tx["hex"], ggrandchild_tx["hex"]])
-
-        # Submit older package and check acceptance
-        result_submit_older = node.submitpackage(package=[parent_tx["hex"], child_tx["hex"]])
-        assert_equal(result_submit_older["package_msg"], "success")
+        # A linear chain is a valid ancestor package: submitting them all together works.
+        result_chain = node.submitpackage([parent_tx["hex"], child_tx["hex"], grandchild_tx["hex"], ggrandchild_tx["hex"]])
+        assert_equal(result_chain["package_msg"], "success")
         mempool = node.getrawmempool()
-        assert parent_tx["txid"] in mempool
-        assert child_tx["txid"] in mempool
-
-        # Submit younger package and check acceptance
-        result_submit_younger = node.submitpackage(package=[grandchild_tx["hex"], ggrandchild_tx["hex"]])
-        assert_equal(result_submit_younger["package_msg"], "success")
-        mempool = node.getrawmempool()
-
         assert parent_tx["txid"] in mempool
         assert child_tx["txid"] in mempool
         assert grandchild_tx["txid"] in mempool
@@ -579,6 +568,17 @@ class RPCPackagesTest(BitcoinTestFramework):
 
         # The node should announce each transaction.
         peer.wait_for_broadcast([tx["tx"].wtxid_hex for tx in [parent_tx, child_tx, grandchild_tx, ggrandchild_tx]])
+        self.generate(node, 1)
+
+        self.log.info("Test that a chain with a 0-fee tail is rejected (no PPFC free relay)")
+        # [free_parent (0 fee), paid_middle (high fee), free_child (0 fee)]: the aggregate feerate passes,
+        # but the 0-fee child is its own sub-minimum chunk, so the package must be rejected.
+        free_parent = self.wallet.create_self_transfer(fee_rate=Decimal("0"))
+        paid_middle = self.wallet.create_self_transfer(utxo_to_spend=free_parent["new_utxo"], fee=Decimal("0.00050000"))
+        free_child = self.wallet.create_self_transfer(utxo_to_spend=paid_middle["new_utxo"], fee_rate=Decimal("0"))
+        result_ppfc = node.submitpackage([free_parent["hex"], paid_middle["hex"], free_child["hex"]])
+        assert result_ppfc["package_msg"] != "success", "a 0-fee tail chunk must be rejected"
+        assert free_child["txid"] not in node.getrawmempool(), "0-fee tail must not enter the mempool"
         self.generate(node, 1)
 
 

@@ -407,13 +407,13 @@ BOOST_AUTO_TEST_CASE(package_submission_tests)
     CTransactionRef tx_grandchild = MakeTransactionRef(mtx_grandchild);
     package_3gen.push_back(tx_grandchild);
 
-    // 3 Generations is not allowed.
+    // 3 generations form a linear chain, which is a valid ancestor package. Check with test_accept so
+    // the mempool state is left unchanged for the tests that follow.
     {
-        auto result_3gen_submit = ProcessNewPackage(m_node.chainman->ActiveChainstate(), *m_node.mempool,
-                                                    package_3gen, /*test_accept=*/false, /*client_maxfeerate=*/{});
-        BOOST_CHECK(result_3gen_submit.m_state.IsInvalid());
-        BOOST_CHECK_EQUAL(result_3gen_submit.m_state.GetResult(), PackageValidationResult::PCKG_POLICY);
-        BOOST_CHECK_EQUAL(result_3gen_submit.m_state.GetRejectReason(), "package-not-child-with-parents");
+        auto result_3gen = ProcessNewPackage(m_node.chainman->ActiveChainstate(), *m_node.mempool,
+                                             package_3gen, /*test_accept=*/true, /*client_maxfeerate=*/{});
+        BOOST_CHECK_MESSAGE(result_3gen.m_state.IsValid(),
+                            "3-generation ancestor package unexpectedly rejected: " << result_3gen.m_state.GetRejectReason());
         BOOST_CHECK_EQUAL(m_node.mempool->size(), expected_pool_size);
     }
 

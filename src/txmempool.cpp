@@ -1127,6 +1127,36 @@ bool CTxMemPool::ChangeSet::CheckMemPoolPolicyLimits()
     return !m_pool->m_txgraph->IsOversized(TxGraph::Level::TOP);
 }
 
+std::vector<std::pair<int64_t, CAmount>> CTxMemPool::ChangeSet::GetNewTxChunkFeeAndVsize() const
+{
+    std::set<const TxGraph::Ref*> added_refs;
+    for (const auto& it : m_entry_vec) added_refs.insert(&*it);
+    std::vector<std::pair<int64_t, CAmount>> result;
+    std::set<const TxGraph::Ref*> visited;
+    for (const auto& added : m_entry_vec) {
+        if (visited.contains(&*added)) continue;
+        // Rebuild chunk boundaries with the graph's own (weight-based) individual feerates, matching
+        // TxGraph's exact chunking, while accumulating sigop-adjusted vbytes for the feerate check.
+        struct Chunk { FeePerWeight fw; int64_t vsize; bool has_new; };
+        std::vector<Chunk> chunks;
+        for (const TxGraph::Ref* ref : m_pool->m_txgraph->GetCluster(*added, TxGraph::Level::TOP)) {
+            visited.insert(ref);
+            const auto* entry{static_cast<const CTxMemPoolEntry*>(ref)};
+            chunks.push_back({m_pool->m_txgraph->GetIndividualFeerate(*ref), entry->GetTxSize(), added_refs.contains(ref)});
+            while (chunks.size() >= 2 && !(ByRatio{chunks.back().fw} < ByRatio{chunks[chunks.size() - 2].fw})) {
+                chunks[chunks.size() - 2].fw += chunks.back().fw;
+                chunks[chunks.size() - 2].vsize += chunks.back().vsize;
+                chunks[chunks.size() - 2].has_new = chunks[chunks.size() - 2].has_new || chunks.back().has_new;
+                chunks.pop_back();
+            }
+        }
+        for (const auto& chunk : chunks) {
+            if (chunk.has_new) result.emplace_back(chunk.vsize, chunk.fw.fee);
+        }
+    }
+    return result;
+}
+
 std::vector<FeePerWeight> CTxMemPool::GetFeerateDiagram() const
 {
     FeePerWeight zero{};

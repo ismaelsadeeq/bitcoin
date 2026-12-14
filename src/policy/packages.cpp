@@ -148,6 +148,30 @@ bool IsChildWithParentsTree(const Package& package)
     });
 }
 
+bool IsAncestorPackage(const Package& package)
+{
+    assert(std::all_of(package.cbegin(), package.cend(), [](const auto& tx){return tx != nullptr;}));
+    if (package.size() < 2) return false;
+
+    // The package is expected to be sorted, so the last transaction is the child.
+    std::unordered_map<Txid, size_t, SaltedTxidHasher> index;
+    for (size_t i{0}; i < package.size(); ++i) index.emplace(package[i]->GetHash(), i);
+
+    // Mark the child, then walk from the back: a transaction that is an ancestor of the child marks
+    // its own in-package parents. Because the package is topologically sorted, a parent has a lower
+    // index than its child, so one backward pass reaches every ancestor.
+    std::vector<bool> is_ancestor(package.size(), false);
+    is_ancestor.back() = true;
+    for (size_t i{package.size()}; i-- > 0;) {
+        if (!is_ancestor[i]) continue;
+        for (const auto& input : package[i]->vin) {
+            if (const auto it{index.find(input.prevout.hash)}; it != index.end()) is_ancestor[it->second] = true;
+        }
+    }
+    // Every transaction must be an ancestor of (or be) the child: no stray transactions.
+    return std::all_of(is_ancestor.cbegin(), is_ancestor.cend(), [](bool b){ return b; });
+}
+
 uint256 GetPackageHash(const std::vector<CTransactionRef>& transactions)
 {
     // Create a vector of the wtxids.

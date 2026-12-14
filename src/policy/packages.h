@@ -84,6 +84,14 @@ bool IsChildWithParents(const Package& package);
  */
 bool IsChildWithParentsTree(const Package& package);
 
+/** Context-free check that a package is a connected "ancestor package": the last transaction is the
+ * unique child, and every other transaction is one of its unconfirmed ancestors reached through
+ * in-package spends. The package is expected to be topologically sorted. This generalizes
+ * IsChildWithParents (a 2-level ancestor package) to linear chains and deeper trees that all converge
+ * on one child, as used by transaction-chain (TRUC bounded-tree) exits.
+ */
+bool IsAncestorPackage(const Package& package);
+
 /** Get the hash of the concatenated wtxids of transactions, with wtxids
  * treated as a little-endian numbers and sorted in ascending numeric order.
  */

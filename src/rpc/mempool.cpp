@@ -1457,8 +1457,8 @@ static RPCMethod submitpackage()
                 txns.emplace_back(MakeTransactionRef(std::move(mtx)));
             }
             CHECK_NONFATAL(!txns.empty());
-            if (txns.size() > 1 && !IsChildWithParentsTree(txns)) {
-                throw JSONRPCTransactionError(TransactionError::INVALID_PACKAGE, "package topology disallowed. not child-with-parents or parents depend on each other.");
+            if (txns.size() > 1 && !IsAncestorPackage(txns)) {
+                throw JSONRPCTransactionError(TransactionError::INVALID_PACKAGE, "package topology disallowed. not an ancestor package (one child with its unconfirmed ancestors).");
             }
 
             NodeContext& node = EnsureAnyNodeContext(request.context);

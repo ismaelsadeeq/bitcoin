@@ -1511,6 +1511,19 @@ PackageMempoolAcceptResult MemPoolAccept::AcceptMultipleTransactionsInternal(con
         return PackageMempoolAcceptResult(package_state, std::move(results));
     }
 
+    // In package-feerate (CPFP) mode only the aggregate feerate was checked above, so a fee-paying
+    // ancestor could still drag a sub-minimum-feerate descendant chunk into the mempool (or vice
+    // versa). Require every staging chunk that holds a package transaction to pay the minimum feerate.
+    if (args.m_package_feerates) {
+        for (const auto& [chunk_vsize, chunk_fee] : m_subpackage.m_changeset->GetNewTxChunkFeeAndVsize()) {
+            TxValidationState chunk_state;
+            if (!CheckFeeRate(chunk_vsize, chunk_fee, chunk_state)) {
+                package_state.Invalid(PackageValidationResult::PCKG_POLICY, "txn-below-min-chunk-feerate", "");
+                return PackageMempoolAcceptResult(package_state, std::move(results));
+            }
+        }
+    }
+
     // Now that we've bounded the resulting possible ancestry count, check package for dust spends
     if (m_pool.m_opts.require_standard) {
         TxValidationState child_state;
@@ -1626,9 +1639,9 @@ PackageMempoolAcceptResult MemPoolAccept::AcceptPackage(const Package& package, 
         return PackageMempoolAcceptResult(package_state_quit_early, {});
     }
 
-    if (package.size() > 1 && !IsChildWithParents(package)) {
-        // All transactions in the package must be a parent of the last transaction. This is just an
-        // opportunity for us to fail fast on a context-free check without taking the mempool lock.
+    if (package.size() > 1 && !IsAncestorPackage(package)) {
+        // Every transaction must be an ancestor of the last transaction. This is just an opportunity
+        // for us to fail fast on a context-free check without taking the mempool lock.
         package_state_quit_early.Invalid(PackageValidationResult::PCKG_POLICY, "package-not-child-with-parents");
         return PackageMempoolAcceptResult(package_state_quit_early, {});
     }
