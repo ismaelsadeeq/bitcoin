@@ -10,6 +10,7 @@
 #include <net_processing.h>
 #include <netmessagemaker.h>
 #include <node/txdownloadman_impl.h>
+#include <primitives/block.h>
 #include <primitives/transaction.h>
 #include <protocol.h>
 #include <script/script.h>
@@ -18,6 +19,7 @@
 #include <test/util/random.h>
 #include <test/util/script.h>
 #include <test/util/setup_common.h>
+#include <test/util/txmempool.h>
 #include <txmempool.h>
 #include <validation.h>
 
