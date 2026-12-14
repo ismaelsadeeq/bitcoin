@@ -83,6 +83,8 @@ add_executable(fuzz
   p2p_headers_presync.cpp
   p2p_private_broadcast.cpp
   p2p_transport_serialization.cpp
+  p2p_txchainrelay_receive.cpp
+  p2p_txchainrelay_send.cpp
   pcp.cpp
   package_eval.cpp
   parse_hd_keypath.cpp
@@ -91,6 +93,7 @@ add_executable(fuzz
   parse_script.cpp
   parse_univalue.cpp
   partially_downloaded_block.cpp
+  txchainrequest.cpp
   policy_estimator_io.cpp
   poolresource.cpp
   pow.cpp

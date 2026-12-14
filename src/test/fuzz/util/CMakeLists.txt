@@ -9,6 +9,7 @@ add_library(test_fuzz STATIC EXCLUDE_FROM_ALL
   net.cpp
   reachability.cpp
   threadinterrupt.cpp
+  txchainrelay.cpp
   ../fuzz.cpp
   ../util.cpp
 )
