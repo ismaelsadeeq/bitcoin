@@ -12,6 +12,7 @@
 #include <test/fuzz/FuzzedDataProvider.h>
 #include <test/fuzz/fuzz.h>
 #include <test/fuzz/util.h>
+#include <test/util/script.h>
 #include <uint256.h>
 #include <util/check.h>
 
@@ -164,13 +165,7 @@ FUZZ_TARGET(tapscript_minicache)
     // Evaluate the Tapscript, with and without the cache. Use a realistic validation weight to let
     // the target catch a "refund on cache hit" bug.
     const auto eval = [&](const BaseSignatureChecker& checker) {
-        ScriptExecutionData execdata;
-        execdata.m_annex_init = true;
-        execdata.m_annex_present = false;
-        execdata.m_tapleaf_hash_init = true;
-        execdata.m_tapleaf_hash = ComputeTapleafHash(TAPROOT_LEAF_TAPSCRIPT, script);
-        execdata.m_validation_weight_left_init = true;
-        execdata.m_validation_weight_left = script.size() + VALIDATION_WEIGHT_OFFSET;
+        ScriptExecutionData execdata{TapscriptExecutionData(script, script.size() + VALIDATION_WEIGHT_OFFSET)};
         std::vector<std::vector<unsigned char>> stack;
         ScriptError err;
         const bool ok{EvalScript(stack, script, SCRIPT_VERIFY_TAPROOT, checker, SigVersion::TAPSCRIPT, execdata, &err)};
