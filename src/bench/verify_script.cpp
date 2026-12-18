@@ -5,6 +5,8 @@
 #include <addresstype.h>
 #include <bench/bench.h>
 #include <coins.h>
+#include <consensus/consensus.h>
+#include <crypto/common.h>
 #include <key.h>
 #include <policy/policy.h>
 #include <primitives/transaction.h>
@@ -16,12 +18,14 @@
 #include <script/signingprovider.h>
 #include <script/verify_flags.h>
 #include <span.h>
+#include <test/util/script.h>
 #include <test/util/transaction_utils.h>
 #include <uint256.h>
 #include <util/check.h>
 #include <util/translation.h>
 
 #include <cstddef>
+#include <cstdint>
 #include <map>
 #include <span>
 #include <vector>
@@ -109,6 +113,104 @@ static void VerifyScriptP2WPKH(benchmark::Bench& bench) { VerifyScriptBench(benc
 static void VerifyScriptP2TR_KeyPath(benchmark::Bench& bench) { VerifyScriptBench(bench, ScriptType::P2TR_KeyPath); }
 static void VerifyScriptP2TR_ScriptPath(benchmark::Bench& bench) { VerifyScriptBench(bench, ScriptType::P2TR_ScriptPath); }
 
+// Fixed key for the Tapscript benchmarks so the leaf and signatures are identical across runs.
+static CKey TapscriptBenchKey()
+{
+    CKey privkey;
+    privkey.Set(uint256::ONE.begin(), uint256::ONE.end(), /*fCompressedIn=*/true);
+    return privkey;
+}
+
+// Benchmark a Tapscript leaf via EvalScript directly so the exact validation weight budget can be
+// granted without constructing and hashing multi-megabyte witness padding, and without measuring
+// Taproot commitment verification. Starts on a stack of `num_sigs` distinct signatures followed by
+// `tail`.
+static void TapscriptLeafBench(benchmark::Bench& bench, const CKey& privkey, const XOnlyPubKey& pubkey,
+                               const CScript& leaf, int checks, int num_sigs,
+                               const std::vector<std::vector<unsigned char>>& tail)
+{
+    CMutableTransaction tx;
+    tx.vin.emplace_back();
+    tx.vout.emplace_back(1, CScript{});
+    const CTxOut spent_output{2, GetScriptForDestination(WitnessV1Taproot{pubkey})};
+
+    // The input has no witness since EvalScript is called directly rather than through
+    // VerifyScript(), so force Taproot precomputation.
+    PrecomputedTransactionData txdata;
+    txdata.Init(tx, {spent_output}, /*force=*/true);
+    const MutableTransactionSignatureChecker checker{&tx, /*nInIn=*/0, spent_output.nValue, txdata, MissingDataBehavior::ASSERT_FAIL};
+
+    ScriptExecutionData initial_execdata{TapscriptExecutionData(leaf, int64_t{checks} * VALIDATION_WEIGHT_PER_SIGOP_PASSED)};
+
+    // The sighash does not commit to the stack, so signatures can be made for this execution.
+    // Varying the auxiliary randomness yields distinct valid BIP340 signatures for the same sighash
+    // and public key. SIGHASH_DEFAULT signatures are bare 64-byte signatures without a hashtype byte.
+    uint256 sighash;
+    Assert(SignatureHashSchnorr(sighash, initial_execdata, tx, /*in_pos=*/0, SIGHASH_DEFAULT, SigVersion::TAPSCRIPT, txdata, MissingDataBehavior::ASSERT_FAIL));
+    const KeyPair keypair{privkey.ComputeKeyPair(/*merkle_root=*/nullptr)};
+    std::vector<std::vector<unsigned char>> initial_stack;
+    initial_stack.reserve(num_sigs + tail.size());
+    for (int i{0}; i < num_sigs; ++i) {
+        auto& sig{initial_stack.emplace_back(64)};
+        uint256 aux{};
+        WriteLE32(aux.begin(), static_cast<uint32_t>(i));
+        Assert(keypair.SignSchnorr(sighash, sig, aux));
+    }
+    initial_stack.insert(initial_stack.end(), tail.begin(), tail.end());
+    const std::vector<std::vector<unsigned char>> expected_stack{{1}};
+
+    bench.unit("script").run([&] {
+        // Fresh stack and execution data (holding the sig cache) on every run. Spending the granted
+        // weight down to zero verifies every check executed and was charged.
+        auto stack{initial_stack};
+        ScriptExecutionData execdata{initial_execdata};
+        ScriptError err;
+        const bool ret{EvalScript(stack, leaf, SCRIPT_VERIFY_TAPROOT, checker, SigVersion::TAPSCRIPT, execdata, &err)};
+        Assert(ret && err == SCRIPT_ERR_OK && stack == expected_stack && execdata.m_validation_weight_left == 0);
+    });
+}
+
+// Repeat one signature check up to the block validation-weight bound: all but the first hit the cache.
+static void TapscriptSameSigChecks(benchmark::Bench& bench)
+{
+    ECC_Context ecc_context{};
+    const CKey privkey{TapscriptBenchKey()};
+    const XOnlyPubKey pubkey{privkey.GetPubKey()};
+    // Repeated signature checks in a single input are only bounded by the validation weight budget,
+    // which is capped at ~MAX_BLOCK_WEIGHT / VALIDATION_WEIGHT_PER_SIGOP_PASSED (~80k).
+    constexpr int checks{static_cast<int>(MAX_BLOCK_WEIGHT / VALIDATION_WEIGHT_PER_SIGOP_PASSED)};
+
+    // The signature and public key start on the stack; duplicate the pair for every check. The last
+    // check is OP_CHECKSIG, leaving a single true value on the stack.
+    CScript leaf;
+    leaf.reserve(2 * checks - 1);
+    for (int i{0}; i < checks - 1; ++i) leaf << OP_2DUP << OP_CHECKSIGVERIFY;
+    leaf << OP_CHECKSIG;
+
+    TapscriptLeafBench(bench, privkey, pubkey, leaf, checks, /*num_sigs=*/1, /*tail=*/{ToByteVector(pubkey)});
+}
+
+// Perform as many distinct signature checks as a Tapscript leaf may: every check misses the cache.
+static void TapscriptDistinctSigChecks(benchmark::Bench& bench)
+{
+    ECC_Context ecc_context{};
+    const CKey privkey{TapscriptBenchKey()};
+    const XOnlyPubKey pubkey{privkey.GetPubKey()};
+    const auto pubkey_bytes{ToByteVector(pubkey)};
+    // Distinct signatures must come from the stack (capped at MAX_STACK_SIZE), and one slot is
+    // needed for the public key of the check being performed.
+    constexpr int checks{MAX_STACK_SIZE - 1};
+
+    // One signature per check is consumed off the stack against a key pushed by the leaf. The last
+    // check is OP_CHECKSIG, leaving a single true value on the stack.
+    CScript leaf;
+    leaf.reserve(checks * (1 + pubkey_bytes.size() + 1));
+    for (int i{0}; i < checks - 1; ++i) leaf << pubkey_bytes << OP_CHECKSIGVERIFY;
+    leaf << pubkey_bytes << OP_CHECKSIG;
+
+    TapscriptLeafBench(bench, privkey, pubkey, leaf, checks, /*num_sigs=*/checks, /*tail=*/{});
+}
+
 static void VerifyNestedIfScript(benchmark::Bench& bench)
 {
     std::vector<std::vector<unsigned char>> stack;
@@ -134,4 +236,6 @@ static void VerifyNestedIfScript(benchmark::Bench& bench)
 BENCHMARK(VerifyScriptP2WPKH);
 BENCHMARK(VerifyScriptP2TR_KeyPath);
 BENCHMARK(VerifyScriptP2TR_ScriptPath);
+BENCHMARK(TapscriptSameSigChecks);
+BENCHMARK(TapscriptDistinctSigChecks);
 BENCHMARK(VerifyNestedIfScript);
